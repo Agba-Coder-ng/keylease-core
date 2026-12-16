@@ -435,6 +435,12 @@ jobs:
   audit:
     name: Security Audit
     runs-on: ubuntu-latest
+    # audit-check reports its result as a check run, which needs checks: write.
+    # Job-level permissions replace the workflow default, so contents: read is
+    # restated.
+    permissions:
+      contents: read
+      checks: write
     steps:
       - uses: actions/checkout@v7
       - uses: rustsec/audit-check@v2.0.0
