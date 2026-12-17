@@ -49,3 +49,49 @@ EOF
   [ "$status" -eq 1 ]
   [[ "$output" == *"KEYLEASE_SERVICE_ID must be a positive integer"* ]]
 }
+
+@test "request-cancel calls request_early_cancel with consumer identity" {
+  run "$SCRIPT" request-cancel --lease-id 7 --env "$ENV"
+  [ "$status" -eq 0 ]
+  grep -q 'get_service.*--service_id 1' "$STUB_LOG"
+  grep -q 'keys address consumer' "$STUB_LOG"
+  grep -q 'request_early_cancel.*--consumer G.*--lease_id 7' "$STUB_LOG"
+  ! grep -q 'secret' "$STUB_LOG"
+}
+
+@test "withdraw-cancel calls withdraw_early_cancel with consumer identity" {
+  run "$SCRIPT" withdraw-cancel --lease-id 7 --env "$ENV"
+  [ "$status" -eq 0 ]
+  grep -q 'get_service.*--service_id 1' "$STUB_LOG"
+  grep -q 'keys address consumer' "$STUB_LOG"
+  grep -q 'withdraw_early_cancel.*--consumer G.*--lease_id 7' "$STUB_LOG"
+  ! grep -q 'secret' "$STUB_LOG"
+}
+
+@test "request-cancel rejects missing and malformed lease id" {
+  run "$SCRIPT" request-cancel --env "$ENV"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"--lease-id is required"* ]]
+
+  run "$SCRIPT" request-cancel --lease-id 0 --env "$ENV"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"lease id must be a positive integer"* ]]
+
+  run "$SCRIPT" request-cancel --lease-id abc --env "$ENV"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"lease id must be a positive integer"* ]]
+}
+
+@test "withdraw-cancel rejects missing and malformed lease id" {
+  run "$SCRIPT" withdraw-cancel --env "$ENV"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"--lease-id is required"* ]]
+
+  run "$SCRIPT" withdraw-cancel --lease-id 0 --env "$ENV"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"lease id must be a positive integer"* ]]
+
+  run "$SCRIPT" withdraw-cancel --lease-id abc --env "$ENV"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"lease id must be a positive integer"* ]]
+}
