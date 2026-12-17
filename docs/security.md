@@ -76,20 +76,14 @@ take more than it is owed, and it cannot prevent the consumer's refund.
     therefore never be listed at a price that cannot fund even the smallest
     (one-call) lease, and the worst legal `rate × calls` product stays far inside
     `i128`, so a consumer's quote is always the amount that moves.
-13. **The admin cannot redirect user funds.** It can call `set_token`, the
-    upgrade entry points, the admin-rotation entry points and
-    `resolve_challenge`. Resolution only chooses between the provider's
-    proposal and a full consumer refund; there is no path that pays an arbitrary
-    recipient.
-14. **Every mutation is authenticated.** No state-changing entry point trusts its
-11. **The admin cannot redirect user funds beyond the capped protocol fee.** It
+13. **The admin cannot redirect user funds beyond the capped protocol fee.** It
     can call `set_token`, `set_protocol_fee` (capped at 1,000 bps and charged only
     on provider earnings at settlement), the upgrade entry points, the
     admin-rotation entry points and `resolve_challenge`. Resolution only chooses
     between the provider's proposal and a full consumer refund; apart from the
     configured fee recipient and the split already recorded on chain, there is no
     path that pays an arbitrary recipient.
-12. **Every mutation is authenticated.** No state-changing entry point trusts its
+14. **Every mutation is authenticated.** No state-changing entry point trusts its
     caller without `require_auth()`. `finalize_settlement` is permissionless by
     design: it can only release the exact split already recorded on chain.
 15. **A sponsor cannot spend your balance.** `create_lease_for` calls

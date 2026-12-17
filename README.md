@@ -400,10 +400,7 @@ invariants:
 11. **Revocation is not settlement.** A reclaimed lease reports
    `LeaseStatus::Revoked`, keeps `used_calls == 0`, and never enters
    `service_stats`, so refund and revenue stay distinguishable to any reader.
-12. **Bounded admin.** The admin can configure the token, upgrade the Wasm and
-   hand the role over with a two-step `propose_admin` / `accept_admin`. It
-   cannot move escrowed funds.
-10. **Bounded admin.** The admin can configure the token and the capped protocol
+12. **Bounded admin.** The admin can configure the token and the capped protocol
    fee, upgrade the Wasm and hand the role over with a two-step `propose_admin` /
    `accept_admin`. It cannot move escrowed funds.
 

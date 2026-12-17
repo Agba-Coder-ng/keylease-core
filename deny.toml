@@ -27,6 +27,22 @@ ignore = [
     # builds target wasm32v1-none and host tests run on stable x86_64 without
     # avx512ifma/avx512vl, so the vulnerable backend is never compiled.
     { id = "RUSTSEC-2026-0620", reason = "ed25519-dalek 2 pins curve25519-dalek 4; AVX-512 backend is never enabled" },
+    # chrono is an optional transitive dependency of the pinned Soroban SDK
+    # tree. The upstream crate is unmaintained, and no compatible replacement
+    # is available within the SDK dependency constraints.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained transitive dependency of the pinned Soroban SDK" },
+    # heapless 0.8 is pinned by stellar-strkey in soroban-sdk 26. The reported
+    # implementations are not used by keylease contracts, and compatible patched
+    # releases are unavailable without a Soroban SDK upgrade.
+    { id = "RUSTSEC-2026-0574", reason = "heapless 0.8 pinned by soroban-sdk 26; affected implementation is unused" },
+    { id = "RUSTSEC-2026-0575", reason = "heapless 0.8 pinned by soroban-sdk 26; affected implementation is unused" },
+    { id = "RUSTSEC-2026-0576", reason = "heapless 0.8 pinned by soroban-sdk 26; affected implementation is unused" },
+    { id = "RUSTSEC-2026-0577", reason = "heapless 0.8 pinned by soroban-sdk 26; affected implementation is unused" },
+    { id = "RUSTSEC-2026-0578", reason = "heapless 0.8 pinned by soroban-sdk 26; affected implementation is unused" },
+    { id = "RUSTSEC-2026-0579", reason = "heapless 0.8 pinned by soroban-sdk 26; affected implementation is unused" },
+    { id = "RUSTSEC-2026-0580", reason = "heapless 0.8 pinned by soroban-sdk 26; affected implementation is unused" },
+    { id = "RUSTSEC-2026-0581", reason = "heapless 0.8 pinned by soroban-sdk 26; affected implementation is unused" },
+    { id = "RUSTSEC-2026-0582", reason = "heapless 0.8 pinned by soroban-sdk 26; affected implementation is unlikely to reach u16::MAX capacity" },
 ]
 
 [licenses]
