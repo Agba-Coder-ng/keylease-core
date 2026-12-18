@@ -85,6 +85,7 @@ It covers argument parsing, the mainnet guard, `--dry-run` plans and the
 | `scripts/sandbox-local.sh` | Local-network sandbox: deploy, write `.env.sandbox`, tear down. |
 | `scripts/check-no-std.sh` | Checks the release Wasm is built without `std` and crates forbid `unsafe`. |
 | `scripts/check-release.sh` | Verifies version, release notes, changelog, clean tree, and optional Wasm checksums before tagging. |
+| `scripts/sync-contract-reference.sh` | Checks or regenerates ABI tables in `docs/contract-reference.md` from `contracts/registry/abi_snapshot.json`. |
 | `scripts/create-issues.sh` | Batch Wave backlog creation. |
 | `scripts/setup-repo.sh` | Topics, labels, branch protection. |
 | `tests/` | bats coverage for the shell scripts, with CLI stubs in `tests/stubs`. |
@@ -174,11 +175,17 @@ contract ABI: exported functions, event specs, and error discriminants. The
 `abi_snapshot` test in `contracts/registry/src/test_abi.rs` compares the
 current contract surface against this file and fails on any drift.
 
-To update the snapshot after a legitimate additive change:
+To update the snapshot and refresh the marked tables in
+[`docs/contract-reference.md`](contract-reference.md) after a legitimate
+additive change:
 
 ```bash
 UPDATE_ABI_SNAPSHOT=1 cargo test -p keylease-registry abi_snapshot -- --nocapture
+./scripts/sync-contract-reference.sh --update
 ```
+
+CI runs `./scripts/sync-contract-reference.sh --check` on every pull request and
+fails if `docs/contract-reference.md` drifts from `abi_snapshot.json`.
 
 Review the diff carefully — renames, removals, reordering, or discriminant
 changes are breaking ABI changes and should not be accepted without an explicit

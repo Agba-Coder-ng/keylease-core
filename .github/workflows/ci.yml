@@ -319,6 +319,8 @@ jobs:
       # file `markdownlint-cli2` reads in the repository root. Headings, links
       # and list style are checked here; `mkdocs build --strict` (docs.yml)
       # keeps checking navigation and anchors.
+      - name: Check contract reference tables match ABI snapshot
+        run: ./scripts/sync-contract-reference.sh --check
       - uses: DavidAnson/markdownlint-cli2-action@3ce8f712b5d8f31acd8e201be6d97e3d2bb23eb7 # v25.1.0
 
   actionlint:
