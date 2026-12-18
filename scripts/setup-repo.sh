@@ -100,10 +100,14 @@ PROTECTION='{
       "Clippy",
       "Test",
       "Build (wasm32v1-none)",
-      "Secret Scan",
+      "SBOM (CycloneDX)",
+      "Rustdoc",
       "Spell Check",
       "Markdown Lint",
+      "Action Lint",
+      "Secret Scan",
       "Dependency Policy",
+      "Security Audit",
       "Malware Scan"
     ]
   },
