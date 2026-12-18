@@ -86,22 +86,32 @@ pub struct MockToken;
 
 #[contractimpl]
 impl MockToken {
-    /// Initialize the token and appoint `admin` as the sole minter.
+    /// Initialize the token with the default 7 decimals and appoint `admin` as
+    /// the sole minter.
     pub fn init(env: Env, admin: Address) -> Result<(), TokenError> {
+        let name = String::from_str(&env, "KeyLease Mock Token");
+        let symbol = String::from_str(&env, "KLMOCK");
+        Self::init_with_metadata(env, admin, 7, name, symbol)
+    }
+
+    /// Initialize the token with custom `decimals`, `name` and `symbol`, and
+    /// appoint `admin` as the sole minter.
+    pub fn init_with_metadata(
+        env: Env,
+        admin: Address,
+        decimals: u32,
+        name: String,
+        symbol: String,
+    ) -> Result<(), TokenError> {
         if env.storage().instance().has(&DataKey::Admin) {
             return Err(TokenError::AlreadyInitialized);
         }
         admin.require_auth();
 
         env.storage().instance().set(&DataKey::Admin, &admin);
-        env.storage().instance().set(&DataKey::Decimals, &7u32);
-        env.storage().instance().set(
-            &DataKey::Name,
-            &String::from_str(&env, "KeyLease Mock Token"),
-        );
-        env.storage()
-            .instance()
-            .set(&DataKey::Symbol, &String::from_str(&env, "KLMOCK"));
+        env.storage().instance().set(&DataKey::Decimals, &decimals);
+        env.storage().instance().set(&DataKey::Name, &name);
+        env.storage().instance().set(&DataKey::Symbol, &symbol);
         Ok(())
     }
 
@@ -217,7 +227,7 @@ impl MockToken {
         read_balance(&env, &id)
     }
 
-    /// Number of decimals (always 7).
+    /// Number of decimals reported by this token (defaults to 7).
     pub fn decimals(env: Env) -> u32 {
         env.storage()
             .instance()
@@ -440,5 +450,33 @@ mod tests {
         assert_eq!(TokenError::NotInitialized as u32, 5);
         assert_eq!(TokenError::Unauthorized as u32, 6);
         assert_eq!(TokenError::Overflow as u32, 7);
+    }
+
+    #[test]
+    fn init_with_metadata_configures_custom_decimals_and_prevents_reinit() {
+        use soroban_sdk::String;
+
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+
+        for (decimals, label, sym) in [
+            (6u32, "Mock USDC", "MUSDC"),
+            (18u32, "Mock Wrapped ETH", "MWETH"),
+        ] {
+            let token_id = env.register(MockToken, ());
+            let token = MockTokenClient::new(&env, &token_id);
+            let name = String::from_str(&env, label);
+            let symbol = String::from_str(&env, sym);
+
+            token.init_with_metadata(&admin, &decimals, &name, &symbol);
+            assert_eq!(token.decimals(), decimals);
+            assert_eq!(token.name(), name);
+            assert_eq!(token.symbol(), symbol);
+            assert_eq!(
+                token.try_init_with_metadata(&admin, &7, &name, &symbol),
+                Err(Ok(TokenError::AlreadyInitialized))
+            );
+        }
     }
 }
