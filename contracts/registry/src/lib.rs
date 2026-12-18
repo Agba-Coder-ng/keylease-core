@@ -66,7 +66,8 @@ use soroban_sdk::{contract, contractimpl, token, Address, BytesN, Env, String};
 pub use crate::errors::Error;
 pub use crate::events::{
     ContractUpgraded, EscrowTokenSet, LeaseCreated, LeaseRevoked, LeaseSettled,
-    RegistryInitialized, ServiceRegistered, ServiceStatusChanged, EVENT_SCHEMA_VERSION,
+    RegistryInitialized, ServiceRateUpdated, ServiceRegistered, ServiceStatusChanged,
+    EVENT_SCHEMA_VERSION,
 };
 pub use crate::types::{Lease, LeaseStatus, Service};
 
@@ -272,6 +273,50 @@ impl KeyLeaseRegistry {
         Ok(())
     }
 
+    /// Update a service's `rate_per_call` and `endpoint_hash` in place. Only the
+    /// owning provider may call this.
+    ///
+    /// The service keeps its `service_id`, so consumers that already reference
+    /// it stay valid. `rate_per_call` must be strictly positive; a zero or
+    /// negative rate reverts with `Error::InvalidRate`. The `is_active` flag is
+    /// not changed.
+    ///
+    /// Existing leases keep their original rate: `locked_deposit` stays
+    /// escrowed at the rate it was created with and `settle_lease` settles it
+    /// at that same rate. Only leases created after this call use the new rate.
+    ///
+    /// Emits `service_rate_updated`.
+    pub fn update_service(
+        env: Env,
+        provider: Address,
+        service_id: u64,
+        rate_per_call: i128,
+        endpoint_hash: BytesN<32>,
+    ) -> Result<(), Error> {
+        provider.require_auth();
+
+        let mut service = storage::get_service(&env, service_id)?;
+        if service.provider != provider {
+            return Err(Error::Unauthorized);
+        }
+        if rate_per_call <= 0 {
+            return Err(Error::InvalidRate);
+        }
+
+        service.rate_per_call = rate_per_call;
+        service.endpoint_hash = endpoint_hash.clone();
+        storage::save_service(&env, &service);
+        ServiceRateUpdated {
+            service_id,
+            schema_version: EVENT_SCHEMA_VERSION,
+            provider,
+            rate_per_call,
+            endpoint_hash,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------
     // Leases
     // -----------------------------------------------------------------------
@@ -417,8 +462,16 @@ impl KeyLeaseRegistry {
             return Err(Error::LeaseNotSettleable);
         }
 
-        let payout = service
-            .rate_per_call
+        // Settle at the rate the lease was created at, not the service's
+        // current rate: `locked_deposit` was escrowed as
+        // `original_rate * allocated_calls`, so the original rate is recovered
+        // by exact division. A later `update_service` cannot change the rate
+        // of an existing lease or its `locked_deposit`.
+        let rate_per_call = lease
+            .locked_deposit
+            .checked_div(lease.allocated_calls as i128)
+            .ok_or(Error::Overflow)?;
+        let payout = rate_per_call
             .checked_mul(verified_calls as i128)
             .ok_or(Error::Overflow)?;
         let refund = lease

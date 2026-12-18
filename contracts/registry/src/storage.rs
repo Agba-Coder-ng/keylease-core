@@ -14,7 +14,7 @@
 //! | --- | --- | --- | --- |
 //! | `init`, `upgrade`, `register_service` | extend | — | — |
 //! | `set_token` | extend, unless the token is unchanged | — | — |
-//! | `set_service_active` | — | extend (save) | — |
+//! | `set_service_active`, `update_service` | — | extend (save) | — |
 //! | `create_lease` | extend | extend | extend (save) |
 //! | `settle_lease`, `revoke_expired_lease` | — | — | extend (save) |
 //! | [`crate::KeyLeaseRegistry::bump_service`] | — | extend | — |
@@ -164,8 +164,9 @@ pub fn lease_count(env: &Env) -> u64 {
 
 /// Persist a service and keep its entry alive for the standard horizon.
 ///
-/// Every write path (`register_service`, `set_service_active`) goes through
-/// here, so a service that is being maintained never needs an explicit bump.
+/// Every write path (`register_service`, `set_service_active`,
+/// `update_service`) goes through here, so a service that is being maintained
+/// never needs an explicit bump.
 pub fn save_service(env: &Env, service: &Service) {
     let key = DataKey::Service(service.service_id);
     env.storage().persistent().set(&key, service);

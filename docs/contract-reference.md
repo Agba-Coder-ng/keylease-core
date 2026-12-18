@@ -134,6 +134,36 @@ Pause or resume **new** leases for a service.
 - **Notes:** existing leases stay valid and settleable. Deactivation only blocks
   `create_lease`.
 
+### `update_service`
+
+```rust
+pub fn update_service(
+    env: Env,
+    provider: Address,
+    service_id: u64,
+    rate_per_call: i128,
+    endpoint_hash: BytesN<32>,
+) -> Result<(), Error>
+```
+
+Change a service's price and endpoint commitment in place, keeping its
+`service_id`.
+
+- **Caller / auth:** `provider`, and it must own the service. Any other caller
+  reverts with `Unauthorized`.
+- **Trigger:** a provider changes its price or moves its endpoint without
+  abandoning the service id consumers already reference.
+- **Parameters:**
+  - `rate_per_call` — new price per metered call in token stroops; must be `> 0`.
+  - `endpoint_hash` — new 32-byte commitment to the off-chain descriptor.
+- **State:** updates `Service(service_id).rate_per_call` and
+  `endpoint_hash`. `is_active` is unchanged.
+- **Events:** `service_rate_updated { service_id, provider, rate_per_call, endpoint_hash }`.
+- **Errors:** `ServiceNotFound`, `Unauthorized`, `InvalidRate`.
+- **Notes:** existing leases keep the rate they were created at. Their
+  `locked_deposit` is not changed and `settle_lease` settles them at that
+  original rate. Only leases created after the update use the new rate.
+
 ---
 
 ## Leases
@@ -367,6 +397,7 @@ because topics are positional and indexers filter on them.
 | `escrow_token_set` | — | `schema_version`, `admin`, `token` |
 | `service_registered` | `service_id` | `schema_version`, `provider`, `rate_per_call`, `endpoint_hash` |
 | `service_status_changed` | `service_id` | `schema_version`, `provider`, `is_active` |
+| `service_rate_updated` | `service_id` | `schema_version`, `provider`, `rate_per_call`, `endpoint_hash` |
 | `lease_created` | `lease_id` | `schema_version`, `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit` |
 | `lease_settled` | `lease_id` | `schema_version`, `provider`, `verified_calls`, `payout`, `refund` |
 | `lease_revoked` | `lease_id` | `schema_version`, `consumer`, `refund` |

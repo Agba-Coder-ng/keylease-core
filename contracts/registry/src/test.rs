@@ -7,8 +7,8 @@ use soroban_sdk::{
 use keylease_mock_token::{MockToken, MockTokenClient};
 
 use crate::events::{
-    EscrowTokenSet, LeaseCreated, LeaseRevoked, LeaseSettled, ServiceRegistered,
-    ServiceStatusChanged, EVENT_SCHEMA_VERSION,
+    EscrowTokenSet, LeaseCreated, LeaseRevoked, LeaseSettled, ServiceRateUpdated,
+    ServiceRegistered, ServiceStatusChanged, EVENT_SCHEMA_VERSION,
 };
 use crate::storage::{self, LEDGER_BUMP_EXTEND, LEDGER_BUMP_THRESHOLD, MAX_ENTRY_TTL_LEDGERS};
 use crate::{
@@ -263,6 +263,146 @@ fn test_set_service_active_is_provider_only() {
             .try_set_service_active(&impostor, &service_id, &false),
         Err(Ok(Error::Unauthorized))
     );
+}
+
+#[test]
+fn test_update_service_changes_rate_and_endpoint() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let new_endpoint = BytesN::from_array(&env, &[8u8; 32]);
+
+    ctx.registry
+        .update_service(&ctx.provider, &service_id, &250, &new_endpoint);
+
+    let service = ctx.registry.get_service(&service_id);
+    assert_eq!(service.service_id, service_id);
+    assert_eq!(service.provider, ctx.provider);
+    assert_eq!(service.rate_per_call, 250);
+    assert_eq!(service.endpoint_hash, new_endpoint);
+    assert!(service.is_active);
+    assert_eq!(ctx.registry.service_count(), 1);
+}
+
+#[test]
+fn test_update_service_emits_event() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let new_endpoint = BytesN::from_array(&env, &[8u8; 32]);
+
+    ctx.registry
+        .update_service(&ctx.provider, &service_id, &250, &new_endpoint);
+
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &ServiceRateUpdated {
+            schema_version: EVENT_SCHEMA_VERSION,
+            service_id,
+            provider: ctx.provider.clone(),
+            rate_per_call: 250,
+            endpoint_hash: new_endpoint,
+        },
+    );
+}
+
+#[test]
+fn test_update_service_rejects_non_owner() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let impostor = Address::generate(&env);
+    let new_endpoint = BytesN::from_array(&env, &[8u8; 32]);
+
+    assert_eq!(
+        ctx.registry
+            .try_update_service(&impostor, &service_id, &250, &new_endpoint),
+        Err(Ok(Error::Unauthorized))
+    );
+    let service = ctx.registry.get_service(&service_id);
+    assert_eq!(service.rate_per_call, RATE);
+    assert_eq!(service.endpoint_hash, endpoint_hash(&env));
+}
+
+#[test]
+fn test_update_service_rejects_non_positive_rate() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let new_endpoint = BytesN::from_array(&env, &[8u8; 32]);
+
+    for bad_rate in [0i128, -1] {
+        assert_eq!(
+            ctx.registry
+                .try_update_service(&ctx.provider, &service_id, &bad_rate, &new_endpoint),
+            Err(Ok(Error::InvalidRate))
+        );
+    }
+    let service = ctx.registry.get_service(&service_id);
+    assert_eq!(service.rate_per_call, RATE);
+    assert_eq!(service.endpoint_hash, endpoint_hash(&env));
+}
+
+#[test]
+fn test_update_service_rejects_unknown_service() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let new_endpoint = BytesN::from_array(&env, &[8u8; 32]);
+
+    assert_eq!(
+        ctx.registry
+            .try_update_service(&ctx.provider, &404, &250, &new_endpoint),
+        Err(Ok(Error::ServiceNotFound))
+    );
+}
+
+#[test]
+fn test_update_service_keeps_existing_lease_rate() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+
+    // Raise the rate above the one this lease was funded at.
+    ctx.registry
+        .update_service(&ctx.provider, &service_id, &250, &endpoint_hash(&env));
+
+    // The escrow is untouched...
+    assert_eq!(ctx.registry.get_lease(&lease_id).locked_deposit, RATE * 10);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), RATE * 10);
+
+    // ...and settlement pays the original rate, not the new one.
+    env.ledger().set_timestamp(4_601);
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &4);
+
+    assert_eq!(ctx.token.balance(&ctx.provider), RATE * 4);
+    assert_eq!(
+        ctx.token.balance(&ctx.consumer),
+        FUNDING - RATE * 10 + RATE * 6
+    );
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+}
+
+#[test]
+fn test_update_service_new_leases_use_new_rate() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+
+    ctx.registry
+        .update_service(&ctx.provider, &service_id, &250, &endpoint_hash(&env));
+
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+
+    assert_eq!(ctx.registry.get_lease(&lease_id).locked_deposit, 250 * 10);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 250 * 10);
 }
 
 // ---------------------------------------------------------------------------
@@ -1224,6 +1364,10 @@ fn test_service_and_lease_events_are_versioned() {
     assert_events_are_versioned(&env, &registry_id);
     ctx.registry
         .set_service_active(&ctx.provider, &service_id, &true);
+
+    ctx.registry
+        .update_service(&ctx.provider, &service_id, &150, &endpoint_hash(&env));
+    assert_events_are_versioned(&env, &registry_id);
 
     let lease_id = ctx
         .registry
