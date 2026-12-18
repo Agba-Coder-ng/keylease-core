@@ -7279,7 +7279,6 @@ fn run_service_stats_model(seed: u64, steps: usize) {
             &expected,
             &std::format!("seed={seed} step={step} op={op}"),
         );
-=======
     }
 }
 
@@ -7293,7 +7292,6 @@ fn test_service_stats_property_model_matches_finalized_settlements() {
         0xa5a5_5a5a_f0f0_0f0f,
     ] {
         run_service_stats_model(seed, 60);
-=======
     }
 }
 
@@ -7421,7 +7419,6 @@ fn test_service_stats_model_regression_mixed_lifecycle() {
             total_payout: RATE * 5 * 5,
         }
     );
-=======
 }
 
 // ---------------------------------------------------------------------------
@@ -7610,7 +7607,6 @@ fn run_lease_lifecycle_matrix(backend: &TokenBackend, rate_per_call: i128) -> Le
         revoked_consumer_refund,
         revoked_status,
         service_stats,
->>>>>>> 8c79cb8 (test(registry,mock_token): add 6, 7, 18 decimal SEP-41 and SAC test matrix (#315))
     }
 }
 
@@ -7684,7 +7680,6 @@ fn test_same_lease_shapes_match_between_native_sac_and_sep41_tokens() {
             custom_outcome, sac_outcome,
             "lease shape outcome for {decimals}-decimal SEP-41 token diverged from native SAC"
         );
->>>>>>> 8c79cb8 (test(registry,mock_token): add 6, 7, 18 decimal SEP-41 and SAC test matrix (#315))
     }
 }
 
@@ -7813,7 +7808,6 @@ fn test_caps_apply_in_base_units_across_decimals_and_sac() {
             other => panic!("unexpected decimals {other} in matrix"),
         }
     }
->>>>>>> 8c79cb8 (test(registry,mock_token): add 6, 7, 18 decimal SEP-41 and SAC test matrix (#315))
 }
 
 // ---------------------------------------------------------------------------
