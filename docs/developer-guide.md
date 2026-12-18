@@ -173,6 +173,13 @@ contract ABI: exported functions, event specs, and error discriminants. The
 `abi_snapshot` test in `contracts/registry/src/test_abi.rs` compares the
 current contract surface against this file and fails on any drift.
 
+In addition, `event_docs_match_events_rs` in `contracts/registry/src/test.rs`
+parses every `#[contractevent]` definition in `contracts/registry/src/events.rs`
+and verifies that its event name, `#[topic]` fields, and payload fields match
+the `## Events` table in [`docs/contract-reference.md`](contract-reference.md#events).
+Update that table whenever an event or payload field is added so `cargo test --all`
+stays green.
+
 To update the snapshot after a legitimate additive change:
 
 ```bash

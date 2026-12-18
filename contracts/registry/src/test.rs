@@ -6810,3 +6810,302 @@ fn test_paused_contract_still_releases_settlement_and_revocation_refunds() {
         consumer_before + RATE * 6 + RATE * 10
     );
 }
+
+mod event_docs_sync {
+    extern crate std;
+
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::format;
+    use std::string::{String, ToString};
+    use std::vec::Vec;
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    struct EventSpec {
+        topics: Vec<String>,
+        payload: Vec<String>,
+    }
+
+    fn to_snake_case(name: &str) -> String {
+        let mut out = String::new();
+        for (idx, ch) in name.chars().enumerate() {
+            if ch.is_uppercase() {
+                if idx > 0 {
+                    out.push('_');
+                }
+                for lower in ch.to_lowercase() {
+                    out.push(lower);
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    fn strip_line_comment(line: &str) -> &str {
+        match line.find("//") {
+            Some(idx) => &line[..idx],
+            None => line,
+        }
+    }
+
+    fn parse_events_rs(src: &str) -> BTreeMap<String, EventSpec> {
+        let mut events = BTreeMap::new();
+        let mut saw_contractevent = false;
+        let mut in_struct: Option<(String, EventSpec)> = None;
+        let mut next_is_topic = false;
+
+        for raw_line in src.lines() {
+            let line = strip_line_comment(raw_line).trim();
+            if line.is_empty() {
+                continue;
+            }
+
+            if let Some((event_name, mut spec)) = in_struct.take() {
+                if line.starts_with('}') {
+                    assert!(
+                        events.insert(event_name.clone(), spec).is_none(),
+                        "duplicate event struct parsed for `{event_name}`"
+                    );
+                    next_is_topic = false;
+                    continue;
+                }
+
+                if line == "#[topic]" {
+                    next_is_topic = true;
+                } else if let Some(rest) = line.strip_prefix("pub ") {
+                    if let Some((field_name, _)) = rest.split_once(':') {
+                        let field = field_name.trim().to_string();
+                        if next_is_topic {
+                            spec.topics.push(field);
+                        } else {
+                            spec.payload.push(field);
+                        }
+                        next_is_topic = false;
+                    }
+                }
+                in_struct = Some((event_name, spec));
+                continue;
+            }
+
+            if line == "#[contractevent]" || line.starts_with("#[contractevent(") {
+                saw_contractevent = true;
+                continue;
+            }
+
+            if saw_contractevent {
+                if let Some(rest) = line.strip_prefix("pub struct ") {
+                    let struct_name = rest
+                        .split(|c: char| !c.is_alphanumeric() && c != '_')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    assert!(
+                        !struct_name.is_empty(),
+                        "failed to parse struct name from `{line}`"
+                    );
+                    let event_name = to_snake_case(struct_name);
+                    in_struct = Some((
+                        event_name,
+                        EventSpec {
+                            topics: Vec::new(),
+                            payload: Vec::new(),
+                        },
+                    ));
+                    saw_contractevent = false;
+                    next_is_topic = false;
+                }
+            }
+        }
+
+        assert!(
+            in_struct.is_none(),
+            "unclosed #[contractevent] struct in events.rs"
+        );
+        assert!(
+            !events.is_empty(),
+            "expected at least one #[contractevent] struct in events.rs"
+        );
+        events
+    }
+
+    fn parse_field_cell(cell: &str) -> Vec<String> {
+        let trimmed = cell.trim();
+        if trimmed.is_empty() || trimmed == "—" || trimmed == "-" {
+            return Vec::new();
+        }
+        trimmed
+            .split(',')
+            .map(|part| part.trim().trim_matches('`').trim().to_string())
+            .filter(|part| !part.is_empty())
+            .collect()
+    }
+
+    fn parse_contract_reference_events(md: &str) -> BTreeMap<String, EventSpec> {
+        let mut events = BTreeMap::new();
+        let mut in_events_section = false;
+        let mut saw_separator = false;
+
+        for raw_line in md.lines() {
+            let line = raw_line.trim();
+            if line == "## Events" {
+                in_events_section = true;
+                continue;
+            }
+            if in_events_section && line.starts_with("## ") {
+                break;
+            }
+            if !in_events_section || !line.starts_with('|') {
+                continue;
+            }
+
+            let cells: Vec<&str> = line
+                .trim_matches('|')
+                .split('|')
+                .map(|c| c.trim())
+                .collect();
+            if cells.len() != 3 {
+                continue;
+            }
+            if cells[0] == "Event" {
+                continue;
+            }
+            if cells[0].chars().all(|c| c == '-' || c == ' ') {
+                saw_separator = true;
+                continue;
+            }
+            if !saw_separator {
+                continue;
+            }
+
+            let name = cells[0].trim_matches('`').trim().to_string();
+            let topics = parse_field_cell(cells[1]);
+            let payload = parse_field_cell(cells[2]);
+            assert!(
+                events
+                    .insert(name.clone(), EventSpec { topics, payload })
+                    .is_none(),
+                "duplicate event row `{name}` in docs/contract-reference.md"
+            );
+        }
+
+        assert!(
+            !events.is_empty(),
+            "expected an Events table in docs/contract-reference.md"
+        );
+        events
+    }
+
+    fn diff_field_list(
+        event_name: &str,
+        kind: &str,
+        code_fields: &[String],
+        doc_fields: &[String],
+        diffs: &mut Vec<String>,
+    ) {
+        let code_set: BTreeSet<&String> = code_fields.iter().collect();
+        let doc_set: BTreeSet<&String> = doc_fields.iter().collect();
+
+        for field in code_fields {
+            if !doc_set.contains(field) {
+                diffs.push(format!(
+                    "{event_name}: {kind} field `{field}` present in events.rs but missing from docs/contract-reference.md"
+                ));
+            }
+        }
+        for field in doc_fields {
+            if !code_set.contains(field) {
+                diffs.push(format!(
+                    "{event_name}: {kind} field `{field}` documented in docs/contract-reference.md but missing from events.rs"
+                ));
+            }
+        }
+        if code_set == doc_set && code_fields != doc_fields {
+            diffs.push(format!(
+                "{event_name}: {kind} field order mismatch (events.rs={code_fields:?}, docs={doc_fields:?})"
+            ));
+        }
+    }
+
+    fn diff_event_docs(
+        code: &BTreeMap<String, EventSpec>,
+        docs: &BTreeMap<String, EventSpec>,
+    ) -> Result<(), String> {
+        let mut diffs = Vec::new();
+        let all_names: BTreeSet<&String> = code.keys().chain(docs.keys()).collect();
+
+        for name in all_names {
+            match (code.get(name), docs.get(name)) {
+                (Some(c), None) => diffs.push(format!(
+                    "{name}: defined in events.rs (topics={:?}, payload={:?}) but missing from docs/contract-reference.md",
+                    c.topics, c.payload
+                )),
+                (None, Some(d)) => diffs.push(format!(
+                    "{name}: documented in docs/contract-reference.md (topics={:?}, payload={:?}) but missing from events.rs",
+                    d.topics, d.payload
+                )),
+                (Some(c), Some(d)) => {
+                    diff_field_list(name, "topic", &c.topics, &d.topics, &mut diffs);
+                    diff_field_list(name, "payload", &c.payload, &d.payload, &mut diffs);
+                }
+                (None, None) => unreachable!(),
+            }
+        }
+
+        if diffs.is_empty() {
+            Ok(())
+        } else {
+            Err(diffs.join("\n"))
+        }
+    }
+
+    #[test]
+    fn event_docs_match_events_rs() {
+        let events_src = include_str!("events.rs");
+        let contract_ref = include_str!("../../../docs/contract-reference.md");
+        let code_events = parse_events_rs(events_src);
+        let doc_events = parse_contract_reference_events(contract_ref);
+
+        let declared_count = events_src
+            .lines()
+            .filter(|line| {
+                let trimmed = strip_line_comment(line).trim();
+                trimmed == "#[contractevent]" || trimmed.starts_with("#[contractevent(")
+            })
+            .count();
+        assert_eq!(
+            code_events.len(),
+            declared_count,
+            "parsed event count does not match #[contractevent] count in events.rs"
+        );
+
+        if let Err(diff) = diff_event_docs(&code_events, &doc_events) {
+            panic!(
+                "events.rs and docs/contract-reference.md Events table are out of sync:\n{diff}"
+            );
+        }
+    }
+
+    #[test]
+    fn event_docs_diff_reports_added_renamed_and_missing_fields() {
+        let events_src = include_str!("events.rs");
+        let code_events = parse_events_rs(events_src);
+
+        let drifted_md = "\
+## Events
+
+| Event | Topics | Payload fields |
+| --- | --- | --- |
+| `registry_initialized` | — | `schema_version`, `admin`, `unexpected_extra` |
+| `lease_settled` | `lease_id` | `schema_version`, `provider`, `calls_count`, `payout`, `protocol_fee`, `refund` |
+";
+        let doc_events = parse_contract_reference_events(drifted_md);
+        let err = diff_event_docs(&code_events, &doc_events)
+            .expect_err("drifted documentation must fail diff_event_docs");
+
+        assert!(err.contains("registry_initialized: payload field `unexpected_extra` documented in docs/contract-reference.md but missing from events.rs"));
+        assert!(err.contains("lease_settled: payload field `verified_calls` present in events.rs but missing from docs/contract-reference.md"));
+        assert!(err.contains("lease_settled: payload field `calls_count` documented in docs/contract-reference.md but missing from events.rs"));
+        assert!(err.contains("escrow_token_set: defined in events.rs"));
+    }
+}

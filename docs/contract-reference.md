@@ -1253,7 +1253,9 @@ because topics are positional and indexers filter on them.
 | `protocol_fee_set` | — | `schema_version`, `admin`, `fee_bps`, `fee_recipient` |
 | `service_registered` | `service_id` | `schema_version`, `provider`, `rate_per_call`, `endpoint_hash` |
 | `service_status_changed` | `service_id` | `schema_version`, `provider`, `is_active` |
-| `lease_created` | `lease_id` | `schema_version`, `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit` |
+| `service_rate_updated` | `service_id` | `schema_version`, `provider`, `rate_per_call`, `endpoint_hash` |
+| `service_attestor_set` | `service_id` | `schema_version`, `provider`, `attestor` |
+| `lease_created` | `lease_id` | `schema_version`, `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit`, `rate_per_call` |
 | `lease_transferred` | `lease_id` | `schema_version`, `from`, `to` |
 | `lease_settlement_proposed` | `lease_id` | `schema_version`, `provider`, `verified_calls`, `payout`, `refund`, `challengeable_until` |
 | `lease_challenged` | `lease_id` | `schema_version`, `consumer`, `evidence_hash` |
@@ -1266,7 +1268,9 @@ because topics are positional and indexers filter on them.
 | `lease_delegated` | `lease_id` | `schema_version`, `delegate`, `consumer` |
 | `lease_settled` | `lease_id` | `schema_version`, `provider`, `verified_calls`, `payout`, `protocol_fee`, `refund` |
 | `lease_revoked` | `lease_id` | `schema_version`, `consumer`, `refund` |
-| `contract_upgraded` | — | `schema_version`, `admin`, `new_wasm_hash` |
+| `upgrade_proposed` | — | `schema_version`, `admin`, `new_wasm_hash`, `execute_after` |
+| `upgrade_cancelled` | — | `schema_version`, `admin`, `new_wasm_hash` |
+| `contract_upgraded` | — | `schema_version`, `admin`, `new_wasm_hash`, `execute_after` |
 | `schema_migrated` | — | `schema_version`, `admin`, `from_version`, `to_version` |
 | `admin_transfer_proposed` | — | `schema_version`, `admin`, `new_admin`, `expires_at` |
 | `admin_transfer_canceled` | — | `schema_version`, `admin`, `new_admin` |
