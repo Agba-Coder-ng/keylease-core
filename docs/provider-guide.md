@@ -1,5 +1,27 @@
 # Provider guide
 
+## Command-line helper
+
+[`examples/provider/keylease-provider.sh`](https://github.com/KeyLease-Security/keylease-core/blob/main/examples/provider/keylease-provider.sh)
+validates `.env` settings, contract ids and lease ids before each call while
+keeping signing in the Stellar CLI keystore:
+
+```bash
+cp .env.example .env
+# Set KEYLEASE_CONTRACT_ID, KEYLEASE_SERVICE_ID, KEYLEASE_NETWORK and
+# KEYLEASE_PROVIDER_IDENTITY.
+
+./examples/provider/keylease-provider.sh status --lease-id 1 --env .env
+./examples/provider/keylease-provider.sh settle --lease-id 1 --verified-calls 320 --env .env
+./examples/provider/keylease-provider.sh finalize --lease-id 1 --env .env
+./examples/provider/keylease-provider.sh approve-cancel --lease-id 1 --verified-calls 320 --env .env
+./examples/provider/keylease-provider.sh reject-cancel --lease-id 1 --env .env
+```
+
+Pass `--dry-run` to print the planned `stellar contract invoke` commands without
+submitting anything to the network. The helper never accepts or writes a secret
+seed.
+
 You run an API or RPC endpoint. This guide shows how to sell metered access to it
 with KeyLease instead of handing out a static key, using only Stellar tooling and
 the Soroban contract.

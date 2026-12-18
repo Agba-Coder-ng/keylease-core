@@ -466,9 +466,11 @@ that is being read and not written for the length of its horizon.
 ### Runnable Event Indexer Example
 
 An example event indexer is provided in [`examples/indexer`](../examples/indexer).
-It polls Soroban RPC `getEvents` for `lease_created` and `lease_settled` contract events,
-maintains a local file-based lease ledger (`lease_ledger.json`), and prints payouts and refunds
-when leases settle.
+It polls Soroban RPC `getEvents` across every contract lifecycle event in
+`contracts/registry/src/events.rs`, maintains a local file-based projection
+(`lease_ledger.json`) of leases, services, admin/upgrade state, and emergency
+pause status, and reconciles proposals, challenges, transfers, early
+cancellations, settlements, and revocations.
 
 Because indexing relies purely on reading historical and live RPC event logs,
 **no secret keys or transaction signing are required**—any read-only identity or anonymous client
@@ -492,25 +494,73 @@ Options:
 
 - `--rpc-url <URL>`: Soroban RPC endpoint (default: `https://soroban-testnet.stellar.org`).
 - `--contract-id <ID>`: The KeyLease registry contract address (`C...`).
-- `--start-ledger <N>`: Ledger sequence number to start indexing from.
-- `--ledger-file <PATH>`: Path to persist the JSON lease ledger (default: `lease_ledger.json`).
+- `--start-ledger <N>`: Ledger sequence number to start indexing from (overrides the stored cursor).
+- `--ledger-file <PATH>`: Path to persist the JSON checkpoint and lease ledger (default: `lease_ledger.json`).
 - `--poll-interval <SECS>`: Interval between RPC polls in seconds (default: 5).
 - `--once`: Run a single poll cycle and exit.
+- `--reset`: Ignore any existing checkpoint file and start from scratch.
 - `--fixture <PATH>`: Offline mode: replay a JSON array of `getEvents` event
   responses without network access.
+
+#### Checkpoint Format, Resuming and Resetting State
+
+The indexer persists its projection and cursor atomically (write-to-temp-file plus
+rename) to `--ledger-file` (or `KEYLEASE_LEDGER_PATH`, default `lease_ledger.json`):
+
+```json
+{
+  "checkpoint_version": 1,
+  "leases": {
+    "42": {
+      "lease_id": 42,
+      "service_id": 1,
+      "consumer": "G...",
+      "allocated_calls": 100,
+      "used_calls": 80,
+      "expires_at": 1735689600,
+      "locked_deposit": 100000000,
+      "settled": true,
+      "provider": "G...",
+      "payout": 80000000,
+      "refund": 20000000,
+      "created_ledger": 5819000,
+      "settled_ledger": 5819120
+    }
+  },
+  "last_indexed_ledger": 5819120
+}
+```
+
+- **Missing file:** on first run, a missing checkpoint starts an empty ledger at
+  `--start-ledger` (default `0`).
+- **Resuming:** when `--start-ledger` is omitted and `last_indexed_ledger > 0`,
+  the indexer automatically resumes from `last_indexed_ledger + 1` so restarts
+  do not reprocess old ledgers.
+- **Corrupt or empty file:** the indexer fails closed with an error naming the
+  file instead of silently discarding escrow records. Back up or delete the
+  file, or pass `--reset` to re-index from scratch.
+- **Resetting state:** delete `lease_ledger.json` (or run with `--reset` and an
+  explicit `--start-ledger <LEDGER_SEQUENCE>`).
 
 #### Topic Layout and Filtering
 
 The indexer matches on the contract's real event structure:
 
-- **Topic 0**: Event name symbol (`lease_created` or `lease_settled`).
-- **Topic 1**: Lease identifier (`u64`).
-- **Value**: Event data map containing:
-  - `lease_created`: `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit`.
-  - `lease_settled`: `provider`, `verified_calls`, `payout`, `protocol_fee`, `refund`.
+- **Topic 0**: Event name symbol (all 29 contract events: admin/configuration,
+  pause/unpause, upgrade/migration, service lifecycle/attestor, lease creation/
+  delegation/transfer, early cancellation, settlement proposal, challenges,
+  final settlement, and revocation).
+- **Topic 1**: `lease_id` or `service_id` (`u64`) for lease and service events;
+  admin, upgrade, and pause events carry no secondary topic.
+- **Value**: Event data map carrying `schema_version` (`0` when absent, up to
+  `1`) plus the event's typed fields.
 
-When a `lease_settled` event is observed, the indexer reconciles the stored record, updates its status
-to `Settled`, and outputs the recorded payout and refund amounts.
+Each parsed event updates the in-memory `LeaseLedger` projection deterministically:
+`lease_transferred` updates `consumer` and clears any pending cancellation
+request, `lease_settlement_proposed` and `lease_challenged` record pending and
+disputed state without marking funds finalized, and `lease_settled`,
+`lease_cancelled`, and `lease_revoked` close the lease and record final payouts
+and refunds.
 
 ## Settling
 
