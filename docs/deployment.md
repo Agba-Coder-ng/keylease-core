@@ -213,6 +213,23 @@ stellar contract invoke --id "$REGISTRY" --source-account keylease-admin \
 
 ## Verifying a deployment
 
+Before running deployment verification or client tools against `.env`, validate
+the file locally against [`.env.example`](https://github.com/KeyLease-Security/keylease-core/blob/main/.env.example):
+
+```bash
+./scripts/check-env.sh --env-file .env
+# Preview the checks without reading .env:
+./scripts/check-env.sh --dry-run
+```
+
+`check-env.sh` checks that required keys (`KEYLEASE_NETWORK`, `KEYLEASE_RPC_URL`,
+`KEYLEASE_CONTRACT_ID`, `KEYLEASE_SERVICE_ID`, `KEYLEASE_TOKEN_ADDRESS`) are
+present, rejects unknown `KEYLEASE_*` keys, validates `C...`/`G...` Stellar
+strkey addresses, positive integers and 64-hex digests, and rejects Stellar
+secret seeds (`S...`) without printing secret values. It exits `0` when clean,
+`1` on validation errors, `2` on invalid CLI arguments, and `3` when only
+warnings (such as `KEYLEASE_NETWORK=mainnet`) are raised.
+
 ```bash
 stellar contract invoke --id $REGISTRY --source-account keylease-admin --network testnet -- version
 stellar contract invoke --id $REGISTRY --source-account keylease-admin --network testnet -- get_admin
