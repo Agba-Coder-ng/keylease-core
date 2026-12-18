@@ -84,6 +84,8 @@ It covers argument parsing, the mainnet guard, `--dry-run` plans and the
 | `scripts/deploy-testnet.sh` | Sequential testnet deploy and upgrade. |
 | `scripts/sandbox-local.sh` | Local-network sandbox: deploy, write `.env.sandbox`, tear down. |
 | `scripts/check-no-std.sh` | Checks the release Wasm is built without `std` and crates forbid `unsafe`. |
+| `scripts/check-release.sh` | Verifies version, release notes, changelog, clean tree, and optional Wasm checksums before tagging. |
+| `scripts/sync-contract-reference.sh` | Checks or regenerates ABI tables in `docs/contract-reference.md` from `contracts/registry/abi_snapshot.json`. |
 | `scripts/create-issues.sh` | Batch Wave backlog creation. |
 | `scripts/setup-repo.sh` | Topics, labels, branch protection. |
 | `tests/` | bats coverage for the shell scripts, with CLI stubs in `tests/stubs`. |
@@ -173,23 +175,17 @@ contract ABI: exported functions, event specs, and error discriminants. The
 `abi_snapshot` test in `contracts/registry/src/test_abi.rs` compares the
 current contract surface against this file and fails on any drift.
 
-Alongside it, `error_docs_match_abi_snapshot` (also in
-`contracts/registry/src/test_abi.rs`, run by `cargo test --all` in CI) parses
-the `## Error codes` table in `docs/contract-reference.md` and verifies that
-every code number and variant name matches the `Error` enum in
-`contracts/registry/abi_snapshot.json` — failing on missing, extra, or
-renumbered rows with the differing code and Markdown row.
-
-To update the snapshot after a legitimate additive change:
+To update the snapshot and refresh the marked tables in
+[`docs/contract-reference.md`](contract-reference.md) after a legitimate
+additive change:
 
 ```bash
 UPDATE_ABI_SNAPSHOT=1 cargo test -p keylease-registry abi_snapshot -- --nocapture
+./scripts/sync-contract-reference.sh --update
 ```
 
-If you appended a variant to `contracts/registry/src/errors.rs`, update
-`ERROR_ABI` in `contracts/registry/src/test.rs`, regenerate
-`contracts/registry/abi_snapshot.json` with the command above, and add the
-matching row to `docs/contract-reference.md` before running `cargo test --all`.
+CI runs `./scripts/sync-contract-reference.sh --check` on every pull request and
+fails if `docs/contract-reference.md` drifts from `abi_snapshot.json`.
 
 Review the diff carefully — renames, removals, reordering, or discriminant
 changes are breaking ABI changes and should not be accepted without an explicit
@@ -293,10 +289,19 @@ cargo clippy --target wasm32v1-none --release --all -- -D warnings
 cargo test --all
 cargo build --target wasm32v1-none --release --all
 ./scripts/check-no-std.sh --no-build
+./scripts/check-release.sh vX.Y.Z --verify-wasm
 cargo deny check
 ./scripts/scan-malware.sh
 pip install -r requirements-docs.txt && mkdocs build --strict
 ```
+
+`./scripts/check-release.sh vX.Y.Z --verify-wasm` mirrors the preconditions in
+[`.github/workflows/release.yml`](https://github.com/KeyLease-Security/keylease-core/blob/main/.github/workflows/release.yml):
+it verifies that `Cargo.toml` (and the `contracts/registry/Cargo.toml`
+`keylease-mock-token` pin) match `X.Y.Z`, checks that
+`docs/releases/vX.Y.Z.md` and `## [X.Y.Z]` in `CHANGELOG.md` exist, enforces a
+clean git tree (pass `--allow-dirty` while staging local edits), and prints or
+verifies SHA-256 digests (`--checksums <FILE>`) for the built Wasm artifacts.
 
 The first four are the CI jobs every commit must pass, and
 `check-no-std.sh` runs inside the `Build (wasm32v1-none)` job; `cargo deny check` and
