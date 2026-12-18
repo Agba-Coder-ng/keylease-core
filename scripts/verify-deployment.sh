@@ -28,60 +28,32 @@
 
 set -euo pipefail
 
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+# Sourced at runtime; standalone shellcheck without -x does not follow external files.
+# shellcheck source=scripts/lib/common.sh disable=SC1091
+. "$REPO_ROOT/scripts/lib/common.sh"
+
 ENV_FILE=".env"
 DRY_RUN=0
 
-usage() { sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
-die() { printf '\nerror: %s\n' "$*" >&2; exit 1; }
-info() { printf '    %s\n' "$*"; }
-
-need_value() { if [ $# -lt 2 ] || [ -z "${2:-}" ]; then die "$1 requires a value"; fi; }
+usage() { sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+die() { kl_die "$@"; }
+info() { kl_info "$@"; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --env-file) need_value "$@"; ENV_FILE="$2"; shift ;;
+    --env-file) kl_need_value "$@"; ENV_FILE="$2"; shift ;;
     --env-file=*) ENV_FILE="${1#*=}" ;;
     --dry-run) DRY_RUN=1 ;;
     -h|--help) usage; exit 0 ;;
-    *) printf 'error: unknown argument: %s\n\n' "$1" >&2; usage >&2; exit 2 ;;
+    *) kl_unknown_arg "$1" usage ;;
   esac
   shift
 done
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$REPO_ROOT"
-
-load_env_file() {
-  local file="$1"
-  [ -f "$file" ] || return 0
-  while IFS= read -r line || [ -n "$line" ]; do
-    line="${line#"${line%%[![:space:]]*}"}"
-    [ -z "$line" ] && continue
-    case "$line" in \#*) continue ;; esac
-    case "$line" in
-      *=*) ;;
-      *) continue ;;
-    esac
-    local key="${line%%=*}"
-    local value="${line#*=}"
-    key="${key%"${key##*[![:space:]]}"}"
-    value="${value#"${value%%[![:space:]]*}"}"
-    case "$key" in
-      KEYLEASE_*|SOURCE_ACCOUNT|NETWORK) ;;
-      *) continue ;;
-    esac
-    if [ -z "${!key:-}" ]; then
-      if [[ "$value" =~ ^\".*\"$ ]]; then
-        value="${value:1:${#value}-2}"
-      elif [[ "$value" =~ ^\'.*\'$ ]]; then
-        value="${value:1:${#value}-2}"
-      fi
-      export "$key=$value"
-    fi
-  done < "$file"
-}
-
-load_env_file "$ENV_FILE"
+kl_load_env_file "$ENV_FILE" '^(KEYLEASE_.*|SOURCE_ACCOUNT|NETWORK)$'
 
 KEYLEASE_CONTRACT_ID="${KEYLEASE_CONTRACT_ID:-}"
 KEYLEASE_NETWORK="${KEYLEASE_NETWORK:-${NETWORK:-testnet}}"
