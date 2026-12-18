@@ -123,14 +123,19 @@ stellar events --id <ID> --network testnet --start-ledger <ledger>
 ```
 
 For the same checks with clear pass/fail output, point the verification script
-at your `.env` (or export `KEYLEASE_CONTRACT_ID` and related values):
+at your `.env` (or export `KEYLEASE_CONTRACT_ID` and related values). Set
+`KEYLEASE_EXPECTED_WASM_HASH` to also compare the live on-chain Wasm hash from
+`stellar contract info hash` against an expected SHA-256 digest (when unset,
+the Wasm hash check is skipped):
 
 ```bash
-./scripts/verify-deployment.sh --env-file .env
+KEYLEASE_EXPECTED_WASM_HASH=5362d4cb866a0405f17d1adfe8179e63afaca8a7dc741df3c3b87ee0ab75146a \
+  ./scripts/verify-deployment.sh --env-file .env
 ```
 
-The script checks `version`, `get_admin`, `get_token` and the configured demo
-service, exits non-zero on any mismatch, and supports `--dry-run`.
+The script checks `version`, `get_admin`, `get_token`, the configured demo
+service, and (when `KEYLEASE_EXPECTED_WASM_HASH` is set) the deployed Wasm
+hash, exits non-zero on any mismatch, and supports `--dry-run`.
 
 `version()` must match the release this page claims, `get_admin()` must be the
 documented admin, and `escrow_token_set` / `service_registered` events must
@@ -138,13 +143,24 @@ appear at the recorded deployment ledger.
 
 The deployed Wasm is reproducible from this tree — its hash matches
 `stellar contract info hash`. CI also builds the release Wasm twice from clean
-targets and compares hashes, failing if they differ:
+targets and compares hashes, failing if they differ. Obtain the expected hash
+from the `Wasm hash` row in the deployment table above, from the release
+`wasm-sha256.txt` (or CI `SHA256SUMS`) checksum artifact, or by hashing a local
+release build:
 
 ```bash
 cargo build --target wasm32v1-none --release --all
 sha256sum target/wasm32v1-none/release/keylease_registry.wasm
+# or: stellar contract info hash --wasm target/wasm32v1-none/release/keylease_registry.wasm
 # 5362d4cb866a0405f17d1adfe8179e63afaca8a7dc741df3c3b87ee0ab75146a
 ```
+
+Checking `KEYLEASE_EXPECTED_WASM_HASH` **complements, rather than replaces**,
+the release checksum: `SHA256SUMS` / `wasm-sha256.txt` proves that a
+downloaded or locally built `.wasm` file matches the tagged release artifact,
+whereas `verify-deployment.sh` proves that the live contract instance on the
+network is actually executing that exact Wasm bytecode (`version()` alone is
+embedded metadata and does not prove the rest of the bytecode matches).
 
 ## Recording a deployment
 

@@ -6,7 +6,7 @@ use soroban_sdk::{
         storage::{Instance as _, Persistent as _},
         Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke,
     },
-    token, xdr, Address, BytesN, Env, Event, IntoVal, Map, Symbol, TryFromVal, Val, Vec,
+    token, xdr, Address, BytesN, Env, Event, IntoVal, Map, String, Symbol, TryFromVal, Val, Vec,
 };
 
 use keylease_mock_token::{MockToken, MockTokenClient};
@@ -7479,4 +7479,780 @@ fn test_service_stats_model_regression_mixed_lifecycle() {
             total_payout: RATE * 5 * 5,
         }
     );
+}
+
+// ---------------------------------------------------------------------------
+// Token decimals matrix (6, 7, 18 decimals & native SAC)
+// ---------------------------------------------------------------------------
+
+enum TokenBackend {
+    CustomMock {
+        decimals: u32,
+        name: &'static str,
+        symbol: &'static str,
+    },
+    NativeSac,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LeaseShapeOutcome {
+    settled_deposit: i128,
+    settled_provider_payout: i128,
+    settled_consumer_refund: i128,
+    settled_status: LeaseStatus,
+    early_cancel_deposit: i128,
+    early_cancel_provider_payout: i128,
+    early_cancel_consumer_refund: i128,
+    early_cancel_status: LeaseStatus,
+    revoked_deposit: i128,
+    revoked_consumer_refund: i128,
+    revoked_status: LeaseStatus,
+    service_stats: ServiceStats,
+}
+
+fn setup_token_backend<'a>(
+    env: &'a Env,
+    backend: &TokenBackend,
+    admin: &Address,
+    consumer: &Address,
+    funding: i128,
+) -> (KeyLeaseRegistryClient<'a>, Address, token::Client<'a>) {
+    let token_id = match backend {
+        TokenBackend::CustomMock {
+            decimals,
+            name,
+            symbol,
+        } => {
+            let id = env.register(MockToken, ());
+            let mock = MockTokenClient::new(env, &id);
+            mock.init_with_metadata(
+                admin,
+                decimals,
+                &String::from_str(env, name),
+                &String::from_str(env, symbol),
+            );
+            mock.mint(consumer, &funding);
+            id
+        }
+        TokenBackend::NativeSac => {
+            let sac = env.register_stellar_asset_contract_v2(admin.clone());
+            let id = sac.address();
+            token::StellarAssetClient::new(env, &id).mint(consumer, &funding);
+            id
+        }
+    };
+
+    let registry_id = env.register(KeyLeaseRegistry, ());
+    let registry = KeyLeaseRegistryClient::new(env, &registry_id);
+    registry.init(admin);
+    registry.set_token(admin, &token_id);
+
+    let token_client = token::Client::new(env, &token_id);
+    (registry, token_id, token_client)
+}
+
+fn mint_backend_tokens(
+    env: &Env,
+    backend: &TokenBackend,
+    token_id: &Address,
+    to: &Address,
+    amount: i128,
+) {
+    match backend {
+        TokenBackend::CustomMock { .. } => {
+            MockTokenClient::new(env, token_id).mint(to, &amount);
+        }
+        TokenBackend::NativeSac => {
+            token::StellarAssetClient::new(env, token_id).mint(to, &amount);
+        }
+    }
+}
+
+/// Run create -> settle -> finalize, early-cancel, and revoke paths on `backend`
+/// for a given `rate_per_call` (in base units) and return the observed outcomes.
+fn run_lease_lifecycle_matrix(backend: &TokenBackend, rate_per_call: i128) -> LeaseShapeOutcome {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_timestamp(1_000);
+
+    let admin = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let consumer = Address::generate(&env);
+    // 25 calls across three leases (10 + 10 + 5) plus headroom.
+    let funding = rate_per_call * 30;
+
+    let (registry, _token_id, token_client) =
+        setup_token_backend(&env, backend, &admin, &consumer, funding);
+    let expected_decimals = match backend {
+        TokenBackend::CustomMock { decimals, .. } => *decimals,
+        TokenBackend::NativeSac => 7,
+    };
+    assert_eq!(token_client.decimals(), expected_decimals);
+
+    let service_id = registry.register_service(&provider, &rate_per_call, &endpoint_hash(&env));
+
+    // 1. Create -> settle -> finalize path (10 calls allocated, 4 verified).
+    let lease_settle = registry.create_lease(&consumer, &service_id, &10, &3_600);
+    let settled_deposit = registry.get_lease(&lease_settle).locked_deposit;
+    assert_eq!(settled_deposit, rate_per_call * 10);
+    assert_eq!(token_client.balance(&registry.address), settled_deposit);
+    assert_eq!(token_client.balance(&consumer), funding - settled_deposit);
+
+    env.ledger().set_timestamp(4_601);
+    registry.settle_lease(&provider, &lease_settle, &4);
+    env.ledger().set_timestamp(4_601 + CHALLENGE_WINDOW_SECS);
+    registry.finalize_settlement(&lease_settle);
+
+    let settled_provider_payout = token_client.balance(&provider);
+    let settled_consumer_refund = token_client.balance(&consumer) - (funding - settled_deposit);
+    let settled_status = registry.lease_status(&lease_settle);
+    assert_eq!(settled_provider_payout, rate_per_call * 4);
+    assert_eq!(settled_consumer_refund, rate_per_call * 6);
+    assert_eq!(settled_status, LeaseStatus::Settled);
+    assert_eq!(token_client.balance(&registry.address), 0);
+
+    // 2. Early-cancel path (10 calls allocated, 3 verified on approval).
+    let provider_before_cancel = token_client.balance(&provider);
+    let consumer_before_cancel = token_client.balance(&consumer);
+    let lease_cancel = registry.create_lease(&consumer, &service_id, &10, &3_600);
+    let early_cancel_deposit = registry.get_lease(&lease_cancel).locked_deposit;
+    assert_eq!(early_cancel_deposit, rate_per_call * 10);
+
+    registry.request_early_cancel(&consumer, &lease_cancel);
+    registry.approve_early_cancel(&provider, &lease_cancel, &3);
+
+    let early_cancel_provider_payout = token_client.balance(&provider) - provider_before_cancel;
+    let early_cancel_consumer_refund =
+        token_client.balance(&consumer) - (consumer_before_cancel - early_cancel_deposit);
+    let early_cancel_status = registry.lease_status(&lease_cancel);
+    assert_eq!(early_cancel_provider_payout, rate_per_call * 3);
+    assert_eq!(early_cancel_consumer_refund, rate_per_call * 7);
+    assert_eq!(early_cancel_status, LeaseStatus::Settled);
+    assert_eq!(token_client.balance(&registry.address), 0);
+
+    // 3. Revoke path (5 calls allocated, provider never settles before grace ends).
+    let provider_before_revoke = token_client.balance(&provider);
+    let consumer_before_revoke = token_client.balance(&consumer);
+    let lease_revoke = registry.create_lease(&consumer, &service_id, &5, &3_600);
+    let revoked_deposit = registry.get_lease(&lease_revoke).locked_deposit;
+    assert_eq!(revoked_deposit, rate_per_call * 5);
+
+    let revoke_at = registry.get_lease(&lease_revoke).expires_at + GRACE + 1;
+    env.ledger().set_timestamp(revoke_at);
+    registry.revoke_expired_lease(&consumer, &lease_revoke);
+
+    let revoked_consumer_refund =
+        token_client.balance(&consumer) - (consumer_before_revoke - revoked_deposit);
+    let revoked_status = registry.lease_status(&lease_revoke);
+    assert_eq!(token_client.balance(&provider), provider_before_revoke);
+    assert_eq!(revoked_consumer_refund, revoked_deposit);
+    assert_eq!(revoked_status, LeaseStatus::Revoked);
+    assert_eq!(token_client.balance(&registry.address), 0);
+
+    let service_stats = registry.service_stats(&service_id);
+    assert_eq!(service_stats.settled_leases, 2);
+    assert_eq!(service_stats.settled_calls, 7);
+    assert_eq!(service_stats.total_payout, rate_per_call * 7);
+
+    LeaseShapeOutcome {
+        settled_deposit,
+        settled_provider_payout,
+        settled_consumer_refund,
+        settled_status,
+        early_cancel_deposit,
+        early_cancel_provider_payout,
+        early_cancel_consumer_refund,
+        early_cancel_status,
+        revoked_deposit,
+        revoked_consumer_refund,
+        revoked_status,
+        service_stats,
+    }
+}
+
+#[test]
+fn test_lifecycle_matrix_across_6_7_and_18_decimal_sep41_tokens() {
+    // 6-decimal token (e.g., USDC): 0.1 token/call = 100_000 base units.
+    let six_dec = run_lease_lifecycle_matrix(
+        &TokenBackend::CustomMock {
+            decimals: 6,
+            name: "Mock USDC",
+            symbol: "MUSDC",
+        },
+        100_000,
+    );
+    assert_eq!(six_dec.settled_deposit, 1_000_000);
+    assert_eq!(six_dec.settled_provider_payout, 400_000);
+    assert_eq!(six_dec.settled_consumer_refund, 600_000);
+
+    // 7-decimal token (Stellar standard): 0.1 token/call = 1_000_000 base units.
+    let seven_dec = run_lease_lifecycle_matrix(
+        &TokenBackend::CustomMock {
+            decimals: 7,
+            name: "KeyLease Mock Token",
+            symbol: "KLMOCK",
+        },
+        1_000_000,
+    );
+    assert_eq!(seven_dec.settled_deposit, 10_000_000);
+    assert_eq!(seven_dec.settled_provider_payout, 4_000_000);
+    assert_eq!(seven_dec.settled_consumer_refund, 6_000_000);
+
+    // 18-decimal token (e.g., ERC-20 style): 1e-9 token/call = 1_000_000_000 base units.
+    // Because MAX_RATE_PER_CALL is 1e12 base units, 18-decimal listings operate in
+    // sub-micro-token base-unit rates (at most 1e-6 whole tokens per call).
+    let eighteen_dec = run_lease_lifecycle_matrix(
+        &TokenBackend::CustomMock {
+            decimals: 18,
+            name: "Mock Wrapped ETH",
+            symbol: "MWETH",
+        },
+        1_000_000_000,
+    );
+    assert_eq!(eighteen_dec.settled_deposit, 10_000_000_000);
+    assert_eq!(eighteen_dec.settled_provider_payout, 4_000_000_000);
+    assert_eq!(eighteen_dec.settled_consumer_refund, 6_000_000_000);
+}
+
+#[test]
+fn test_same_lease_shapes_match_between_native_sac_and_sep41_tokens() {
+    // Compare identical base-unit lease shapes across the native SAC (7 decimals)
+    // and custom SEP-41 tokens with 6, 7, and 18 decimals: because the registry
+    // operates purely in token base units without scaling by `decimals()`,
+    // every backend must produce byte-for-byte identical escrow outcomes.
+    let shared_rate = 1_000_000i128;
+    let sac_outcome = run_lease_lifecycle_matrix(&TokenBackend::NativeSac, shared_rate);
+
+    for (decimals, name, symbol) in [
+        (6u32, "Mock USDC", "MUSDC"),
+        (7u32, "KeyLease Mock Token", "KLMOCK"),
+        (18u32, "Mock Wrapped ETH", "MWETH"),
+    ] {
+        let custom_outcome = run_lease_lifecycle_matrix(
+            &TokenBackend::CustomMock {
+                decimals,
+                name,
+                symbol,
+            },
+            shared_rate,
+        );
+        assert_eq!(
+            custom_outcome, sac_outcome,
+            "lease shape outcome for {decimals}-decimal SEP-41 token diverged from native SAC"
+        );
+    }
+}
+
+#[test]
+fn test_caps_apply_in_base_units_across_decimals_and_sac() {
+    // `MAX_RATE_PER_CALL` and `MAX_LEASE_DEPOSIT` are both 1_000_000_000_000 (10^12)
+    // in the token's smallest base unit (`decimals()` is never queried by the
+    // registry). Real-token consequence per decimal configuration:
+    //   - 6 decimals  (1 token = 10^6  base units): cap = 1,000,000 whole tokens
+    //   - 7 decimals  (1 token = 10^7  base units): cap =   100,000 whole tokens
+    //   - 18 decimals (1 token = 10^18 base units): cap =  0.000001 whole tokens
+    //     (so 1 whole 18-decimal token = 10^18 base units is rejected at listing).
+    let backends = [
+        TokenBackend::CustomMock {
+            decimals: 6,
+            name: "Mock USDC",
+            symbol: "MUSDC",
+        },
+        TokenBackend::CustomMock {
+            decimals: 7,
+            name: "KeyLease Mock Token",
+            symbol: "KLMOCK",
+        },
+        TokenBackend::CustomMock {
+            decimals: 18,
+            name: "Mock Wrapped ETH",
+            symbol: "MWETH",
+        },
+        TokenBackend::NativeSac,
+    ];
+
+    for backend in backends {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000);
+
+        let admin = Address::generate(&env);
+        let provider = Address::generate(&env);
+        let consumer = Address::generate(&env);
+
+        let (registry, token_id, token_client) =
+            setup_token_backend(&env, &backend, &admin, &consumer, MAX_LEASE_DEPOSIT);
+        let decimals = token_client.decimals();
+        let whole_token = 10i128.pow(decimals);
+
+        // Rate cap applies in base units regardless of token decimals.
+        assert_eq!(
+            registry.try_register_service(
+                &provider,
+                &(MAX_RATE_PER_CALL + 1),
+                &endpoint_hash(&env)
+            ),
+            Err(Ok(Error::RateTooHigh)),
+            "decimals={decimals}: MAX_RATE_PER_CALL + 1 must fail"
+        );
+        let max_rate_service =
+            registry.register_service(&provider, &MAX_RATE_PER_CALL, &endpoint_hash(&env));
+
+        // 1 call at MAX_RATE_PER_CALL hits MAX_LEASE_DEPOSIT exactly and succeeds.
+        let lease_at_cap = registry.create_lease(&consumer, &max_rate_service, &1, &3_600);
+        assert_eq!(
+            registry.get_lease(&lease_at_cap).locked_deposit,
+            MAX_LEASE_DEPOSIT
+        );
+
+        // Fund consumer for another lease so rejections come from the cap, not balance.
+        mint_backend_tokens(&env, &backend, &token_id, &consumer, MAX_LEASE_DEPOSIT + 1);
+        assert_eq!(
+            registry.try_create_lease(&consumer, &max_rate_service, &2, &3_600),
+            Err(Ok(Error::DepositTooLarge)),
+            "decimals={decimals}: 2 * MAX_RATE_PER_CALL exceeds MAX_LEASE_DEPOSIT"
+        );
+
+        // Composed product one base unit over MAX_LEASE_DEPOSIT (10_001 * 99_990_001).
+        let sub_rate_service = registry.register_service(&provider, &10_001, &endpoint_hash(&env));
+        assert_eq!(
+            registry.try_create_lease(&consumer, &sub_rate_service, &99_990_001, &3_600),
+            Err(Ok(Error::DepositTooLarge)),
+            "decimals={decimals}: MAX_LEASE_DEPOSIT + 1 must fail"
+        );
+
+        // Real-token consequence checks:
+        match decimals {
+            6 => {
+                // 1 whole 6-decimal token = 10^6 base units; 1,000,000 whole tokens == MAX_LEASE_DEPOSIT.
+                assert_eq!(whole_token, 1_000_000);
+                let one_token_svc =
+                    registry.register_service(&provider, &whole_token, &endpoint_hash(&env));
+                let million_tokens_lease =
+                    registry.create_lease(&consumer, &one_token_svc, &1_000_000, &3_600);
+                assert_eq!(
+                    registry.get_lease(&million_tokens_lease).locked_deposit,
+                    MAX_LEASE_DEPOSIT
+                );
+                assert_eq!(
+                    registry.try_create_lease(&consumer, &one_token_svc, &1_000_001, &3_600),
+                    Err(Ok(Error::DepositTooLarge))
+                );
+            }
+            7 => {
+                // 1 whole 7-decimal token = 10^7 base units; 100,000 whole tokens == MAX_LEASE_DEPOSIT.
+                assert_eq!(whole_token, 10_000_000);
+                let one_token_svc =
+                    registry.register_service(&provider, &whole_token, &endpoint_hash(&env));
+                let hundred_k_lease =
+                    registry.create_lease(&consumer, &one_token_svc, &100_000, &3_600);
+                assert_eq!(
+                    registry.get_lease(&hundred_k_lease).locked_deposit,
+                    MAX_LEASE_DEPOSIT
+                );
+                assert_eq!(
+                    registry.try_create_lease(&consumer, &one_token_svc, &100_001, &3_600),
+                    Err(Ok(Error::DepositTooLarge))
+                );
+            }
+            18 => {
+                // 1 whole 18-decimal token = 10^18 base units > MAX_RATE_PER_CALL (10^12),
+                // so a whole-token per-call rate cannot be registered at all; only
+                // sub-token base-unit rates (<= 10^-6 whole tokens) fit under the cap.
+                assert_eq!(whole_token, 1_000_000_000_000_000_000);
+                assert_eq!(
+                    registry.try_register_service(&provider, &whole_token, &endpoint_hash(&env)),
+                    Err(Ok(Error::RateTooHigh))
+                );
+            }
+            other => panic!("unexpected decimals {other} in matrix"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Differential test: quote_lease vs create_lease
+// ---------------------------------------------------------------------------
+
+/// Deterministic SplitMix64 PRNG so randomized differential tests need no
+/// external crate and remain reproducible across runs.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn gen_range(&mut self, upper_exclusive: u64) -> u64 {
+        self.next_u64() % upper_exclusive
+    }
+}
+
+#[derive(Default)]
+struct QuoteDiffCoverage {
+    valid: usize,
+    invalid_calls: usize,
+    invalid_duration: usize,
+    duration_too_long: usize,
+    service_not_found: usize,
+    service_inactive: usize,
+    invalid_rate: usize,
+    deposit_too_large: usize,
+    overflow: usize,
+}
+
+impl QuoteDiffCoverage {
+    fn record_error(&mut self, err: Error) {
+        match err {
+            Error::InvalidCalls => self.invalid_calls += 1,
+            Error::InvalidDuration => self.invalid_duration += 1,
+            Error::DurationTooLong => self.duration_too_long += 1,
+            Error::ServiceNotFound => self.service_not_found += 1,
+            Error::ServiceInactive => self.service_inactive += 1,
+            Error::InvalidRate => self.invalid_rate += 1,
+            Error::DepositTooLarge => self.deposit_too_large += 1,
+            Error::Overflow => self.overflow += 1,
+            other => panic!("unexpected error in differential quote/create test: {other:?}"),
+        }
+    }
+}
+
+struct QuoteCase {
+    service_id: u64,
+    requested_calls: u32,
+    duration_secs: u64,
+    ledger_time: u64,
+}
+
+fn verify_quote_create_equivalence(
+    env: &Env,
+    ctx: &Ctx,
+    case: &QuoteCase,
+    coverage: &mut QuoteDiffCoverage,
+    case_idx: usize,
+) {
+    let QuoteCase {
+        service_id,
+        requested_calls,
+        duration_secs,
+        ledger_time,
+    } = *case;
+    env.ledger().set_timestamp(ledger_time);
+
+    let leases_before = ctx.registry.lease_count();
+    let services_before = ctx.registry.service_count();
+    let consumer_bal_before = ctx.token.balance(&ctx.consumer);
+    let registry_bal_before = ctx.token.balance(&ctx.registry_id());
+    let service_key = DataKey::Service(service_id);
+    let service_exists = env.as_contract(&ctx.registry_id(), || {
+        env.storage().persistent().has(&service_key)
+    });
+    let service_ttl_before =
+        service_exists.then(|| persistent_ttl(env, &ctx.registry_id(), &service_key));
+    let next_lease_key = DataKey::Lease(leases_before + 1);
+    let next_lease_existed_before = env.as_contract(&ctx.registry_id(), || {
+        env.storage().persistent().has(&next_lease_key)
+    });
+
+    let quote_res = ctx
+        .registry
+        .try_quote_lease(&service_id, &requested_calls, &duration_secs);
+
+    // `quote_lease` must be a pure read: no new leases, no counter bump, no
+    // balance change, no events, and no TTL extension on the service entry.
+    assert_eq!(
+        ctx.registry.lease_count(),
+        leases_before,
+        "case {case_idx}: quote_lease mutated lease_count"
+    );
+    assert_eq!(
+        ctx.registry.service_count(),
+        services_before,
+        "case {case_idx}: quote_lease mutated service_count"
+    );
+    assert_eq!(
+        ctx.token.balance(&ctx.consumer),
+        consumer_bal_before,
+        "case {case_idx}: quote_lease mutated consumer balance"
+    );
+    assert_eq!(
+        ctx.token.balance(&ctx.registry_id()),
+        registry_bal_before,
+        "case {case_idx}: quote_lease mutated registry balance"
+    );
+    assert!(
+        env.events().all().events().is_empty(),
+        "case {case_idx}: quote_lease emitted events"
+    );
+    let next_lease_existed_after = env.as_contract(&ctx.registry_id(), || {
+        env.storage().persistent().has(&next_lease_key)
+    });
+    assert_eq!(
+        next_lease_existed_after, next_lease_existed_before,
+        "case {case_idx}: quote_lease wrote a lease storage entry"
+    );
+    if let Some(ttl_before) = service_ttl_before {
+        let ttl_after = persistent_ttl(env, &ctx.registry_id(), &service_key);
+        assert_eq!(
+            ttl_after, ttl_before,
+            "case {case_idx}: quote_lease changed service TTL"
+        );
+    }
+
+    match quote_res {
+        Ok(Ok(quote)) => {
+            coverage.valid += 1;
+            // Ensure consumer holds enough tokens so valid quotes test
+            // deposit/expiry equivalence rather than test-setup poverty.
+            let current_bal = ctx.token.balance(&ctx.consumer);
+            if current_bal < quote.locked_deposit {
+                ctx.token
+                    .mint(&ctx.consumer, &(quote.locked_deposit - current_bal));
+            }
+            let bal_pre_create = ctx.token.balance(&ctx.consumer);
+
+            let lease_id = ctx.registry.create_lease(
+                &ctx.consumer,
+                &service_id,
+                &requested_calls,
+                &duration_secs,
+            );
+            let lease = ctx.registry.get_lease(&lease_id);
+
+            assert_eq!(
+                lease.locked_deposit, quote.locked_deposit,
+                "case {case_idx}: quoted deposit != created lease locked_deposit"
+            );
+            assert_eq!(
+                lease.expires_at, quote.expires_at,
+                "case {case_idx}: quoted expiry != created lease expires_at"
+            );
+            assert_eq!(
+                lease.allocated_calls, requested_calls,
+                "case {case_idx}: allocated_calls mismatch"
+            );
+            assert_eq!(
+                ctx.token.balance(&ctx.consumer),
+                bal_pre_create - quote.locked_deposit,
+                "case {case_idx}: consumer debit != quoted deposit"
+            );
+        }
+        Err(Ok(expected_err)) => {
+            coverage.record_error(expected_err);
+            let create_res = ctx.registry.try_create_lease(
+                &ctx.consumer,
+                &service_id,
+                &requested_calls,
+                &duration_secs,
+            );
+            assert_eq!(
+                create_res,
+                Err(Ok(expected_err)),
+                "case {case_idx}: create_lease error diverged from quote_lease \
+                 (service={service_id}, calls={requested_calls}, duration={duration_secs}, now={ledger_time})"
+            );
+            assert_eq!(
+                ctx.registry.lease_count(),
+                leases_before,
+                "case {case_idx}: failed create_lease bumped lease_count"
+            );
+        }
+        other => panic!("case {case_idx}: unexpected quote_lease outcome: {other:?}"),
+    }
+}
+
+#[test]
+fn test_differential_quote_lease_matches_create_lease_over_randomized_inputs() {
+    const SEED: u64 = 0x5EED_0316_2026_0001;
+    let mut rng = SplitMix64(SEED);
+
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+
+    // Register services covering rate boundaries plus randomized rates.
+    let mut service_ids: [u64; 18] = [0; 18];
+    let fixed_rates: [i128; 8] = [
+        1,
+        2,
+        100,
+        10_001,
+        MAX_RATE_PER_CALL / 2,
+        MAX_RATE_PER_CALL / 2 + 1,
+        MAX_RATE_PER_CALL - 1,
+        MAX_RATE_PER_CALL,
+    ];
+    for (idx, rate) in fixed_rates.iter().enumerate() {
+        service_ids[idx] = register_service_at(&env, &ctx, *rate);
+    }
+    for slot in service_ids.iter_mut().skip(8).take(6) {
+        let random_rate = 1 + (rng.gen_range(MAX_RATE_PER_CALL as u64) as i128);
+        *slot = register_service_at(&env, &ctx, random_rate);
+    }
+
+    // Inactive service.
+    let inactive_id = register_service_at(&env, &ctx, 1_000);
+    ctx.registry
+        .set_service_active(&ctx.provider, &inactive_id, &false);
+    service_ids[14] = inactive_id;
+
+    // Seed two edge-case services in storage (zero rate & overflowing rate) to
+    // verify `InvalidRate` and `checked_mul` `Overflow` parity as well.
+    let zero_rate_id = register_service_at(&env, &ctx, 1);
+    let overflow_rate_id = register_service_at(&env, &ctx, 1);
+    env.as_contract(&ctx.registry_id(), || {
+        let mut zero_svc: Service = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Service(zero_rate_id))
+            .unwrap();
+        zero_svc.rate_per_call = 0;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Service(zero_rate_id), &zero_svc);
+
+        let mut overflow_svc: Service = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Service(overflow_rate_id))
+            .unwrap();
+        overflow_svc.rate_per_call = i128::MAX;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Service(overflow_rate_id), &overflow_svc);
+    });
+    service_ids[15] = zero_rate_id;
+    service_ids[16] = overflow_rate_id;
+    // Unknown service id.
+    service_ids[17] = 999_999;
+
+    let mut coverage = QuoteDiffCoverage::default();
+
+    // First check deterministic boundary combinations explicitly, then 220 seeded
+    // randomized cases mixing boundaries and uniform samples.
+    let explicit_cases: [(u64, u32, u64, u64); 12] = [
+        (service_ids[0], 0, 3_600, 1_000),
+        (service_ids[0], 10, 0, 1_000),
+        (service_ids[0], 10, MAX_LEASE_DURATION_SECS + 1, 1_000),
+        (service_ids[0], 10, MAX_LEASE_DURATION_SECS, 1_000),
+        (service_ids[14], 10, 3_600, 1_000),
+        (service_ids[17], 10, 3_600, 1_000),
+        (service_ids[15], 10, 3_600, 1_000),
+        (service_ids[16], 2, 3_600, 1_000),
+        (service_ids[3], 99_990_001, 3_600, 1_000),
+        (service_ids[7], 1, 3_600, 1_000),
+        (service_ids[7], 2, 3_600, 1_000),
+        (service_ids[0], 1, 1, u64::MAX),
+    ];
+    for (idx, &(service_id, requested_calls, duration_secs, ledger_time)) in
+        explicit_cases.iter().enumerate()
+    {
+        verify_quote_create_equivalence(
+            &env,
+            &ctx,
+            &QuoteCase {
+                service_id,
+                requested_calls,
+                duration_secs,
+                ledger_time,
+            },
+            &mut coverage,
+            idx,
+        );
+    }
+
+    for i in 0..220usize {
+        let service_id = service_ids[rng.gen_range(service_ids.len() as u64) as usize];
+        let requested_calls = match rng.gen_range(6) {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            3 => u32::MAX,
+            4 => 1 + (rng.gen_range(10_000) as u32),
+            _ => 1 + (rng.next_u64() as u32),
+        };
+        let duration_secs = match rng.gen_range(6) {
+            0 => 0,
+            1 => 1,
+            2 => MAX_LEASE_DURATION_SECS,
+            3 => MAX_LEASE_DURATION_SECS + 1,
+            4 => 1 + rng.gen_range(MAX_LEASE_DURATION_SECS),
+            _ => 1 + rng.gen_range(MAX_LEASE_DURATION_SECS * 2),
+        };
+        let ledger_time = match rng.gen_range(5) {
+            0 => 0,
+            1 => u64::MAX - MAX_LEASE_DURATION_SECS,
+            2 => u64::MAX - (rng.gen_range(MAX_LEASE_DURATION_SECS) + 1),
+            3 => u64::MAX,
+            _ => rng.gen_range(10_000_000),
+        };
+        verify_quote_create_equivalence(
+            &env,
+            &ctx,
+            &QuoteCase {
+                service_id,
+                requested_calls,
+                duration_secs,
+                ledger_time,
+            },
+            &mut coverage,
+            explicit_cases.len() + i,
+        );
+    }
+
+    assert!(coverage.valid > 0, "expected valid quote/create cases");
+    assert!(coverage.invalid_calls > 0, "expected InvalidCalls cases");
+    assert!(
+        coverage.invalid_duration > 0,
+        "expected InvalidDuration cases"
+    );
+    assert!(
+        coverage.duration_too_long > 0,
+        "expected DurationTooLong cases"
+    );
+    assert!(
+        coverage.service_not_found > 0,
+        "expected ServiceNotFound cases"
+    );
+    assert!(
+        coverage.service_inactive > 0,
+        "expected ServiceInactive cases"
+    );
+    assert!(coverage.invalid_rate > 0, "expected InvalidRate cases");
+    assert!(
+        coverage.deposit_too_large > 0,
+        "expected DepositTooLarge cases"
+    );
+    assert!(coverage.overflow > 0, "expected Overflow cases");
+
+    // Also verify TokenNotSet parity over randomized valid-shape inputs when no
+    // escrow token is configured on the registry.
+    let no_token_env = Env::default();
+    no_token_env.mock_all_auths();
+    let admin = Address::generate(&no_token_env);
+    let provider = Address::generate(&no_token_env);
+    let consumer = Address::generate(&no_token_env);
+    let registry_id = no_token_env.register(KeyLeaseRegistry, ());
+    let registry = KeyLeaseRegistryClient::new(&no_token_env, &registry_id);
+    registry.init(&admin);
+    let sid = registry.register_service(&provider, &RATE, &endpoint_hash(&no_token_env));
+
+    for _ in 0..15 {
+        let calls = 1 + (rng.gen_range(500) as u32);
+        let duration = 1 + rng.gen_range(MAX_LEASE_DURATION_SECS);
+        let now = rng.gen_range(10_000_000);
+        no_token_env.ledger().set_timestamp(now);
+        assert_eq!(
+            registry.try_quote_lease(&sid, &calls, &duration),
+            Err(Ok(Error::TokenNotSet))
+        );
+        assert_eq!(
+            registry.try_create_lease(&consumer, &sid, &calls, &duration),
+            Err(Ok(Error::TokenNotSet))
+        );
+    }
 }

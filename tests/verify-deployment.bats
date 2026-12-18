@@ -10,6 +10,17 @@ setup() {
   export SOURCE_ACCOUNT="keylease-admin"
   export KEYLEASE_SERVICE_ID="1"
 
+  CONTRACT_ID="$KEYLEASE_CONTRACT_ID"
+  ZERO_HASH="$(printf '%064d' 0)"
+  OTHER_HASH="$(printf 'ab%.0s' $(seq 1 32))"
+  ENV_FILE="$BATS_TEST_TMPDIR/verify.env"
+  cat >"$ENV_FILE" <<EOF
+KEYLEASE_CONTRACT_ID=$CONTRACT_ID
+KEYLEASE_NETWORK=testnet
+SOURCE_ACCOUNT=keylease-admin
+KEYLEASE_SERVICE_ID=1
+EOF
+
   # Per-test wrapper for `stellar` that answers each read view deterministically
   # from STUB_* env vars while still logging every call to $STUB_LOG.
   mkdir -p "$BATS_TEST_TMPDIR/bin"
@@ -17,6 +28,14 @@ setup() {
 #!/usr/bin/env bash
 set -euo pipefail
 printf 'stellar %s\n' "$*" >>"${STUB_LOG:-/dev/null}"
+if [ "${1:-} ${2:-} ${3:-}" = "contract info hash" ]; then
+  if [ "${STUB_FAIL_INFO_HASH:-0}" = "1" ]; then
+    echo "error: failed to fetch contract info hash" >&2
+    exit 1
+  fi
+  printf '%s\n' "${STUB_WASM_HASH:-$(printf '%064d' 0)}"
+  exit 0
+fi
 if [ "${1:-} ${2:-}" != "contract invoke" ]; then
   exit 0
 fi
@@ -180,4 +199,68 @@ EOF
   run env STUB_FAIL_METHOD=get_protocol_fee "$SCRIPT" --env-file /nonexistent
   [ "$status" -eq 1 ]
   [[ "$output" == *"FAIL get_protocol_fee"* ]]
+}
+
+@test "--help documents KEYLEASE_EXPECTED_WASM_HASH" {
+  run "$SCRIPT" --help
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"KEYLEASE_EXPECTED_WASM_HASH"* ]]
+}
+
+@test "--dry-run reports skipped wasm_hash when KEYLEASE_EXPECTED_WASM_HASH is unset" {
+  run "$SCRIPT" --env-file "$ENV_FILE" --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"wasm_hash (skipped: KEYLEASE_EXPECTED_WASM_HASH unset)"* ]]
+  [ ! -s "$STUB_LOG" ]
+}
+
+@test "--dry-run shows expected wasm_hash when KEYLEASE_EXPECTED_WASM_HASH is set" {
+  run env KEYLEASE_EXPECTED_WASM_HASH="$OTHER_HASH" "$SCRIPT" --env-file "$ENV_FILE" --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"wasm_hash (expect $OTHER_HASH)"* ]]
+  [ ! -s "$STUB_LOG" ]
+}
+
+@test "rejects a malformed KEYLEASE_EXPECTED_WASM_HASH" {
+  run env KEYLEASE_EXPECTED_WASM_HASH=deadbeef "$SCRIPT" --env-file "$ENV_FILE" --dry-run
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"KEYLEASE_EXPECTED_WASM_HASH must be 64 hex characters"* ]]
+}
+
+@test "skips wasm_hash check with a clear message when KEYLEASE_EXPECTED_WASM_HASH is unset" {
+  run "$SCRIPT" --env-file "$ENV_FILE"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"SKIP wasm_hash (KEYLEASE_EXPECTED_WASM_HASH is unset)"* ]]
+  ! grep -q 'contract info hash' "$STUB_LOG"
+}
+
+@test "passes and prints expected and observed hashes when KEYLEASE_EXPECTED_WASM_HASH matches" {
+  UPPER_ZERO="$(printf '%064d' 0)"
+  UPPER_AB="$(printf 'AB%.0s' $(seq 1 32))"
+  run env KEYLEASE_EXPECTED_WASM_HASH="$UPPER_AB" STUB_WASM_HASH="$OTHER_HASH" \
+    "$SCRIPT" --env-file "$ENV_FILE"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"PASS wasm_hash"* ]]
+  [[ "$output" == *"expected: $OTHER_HASH"* ]]
+  [[ "$output" == *"observed: $OTHER_HASH"* ]]
+  grep -q "stellar contract info hash --id $CONTRACT_ID --network testnet" "$STUB_LOG"
+  [ -n "$UPPER_ZERO" ]
+}
+
+@test "fails and prints both expected and observed hashes on wasm_hash mismatch" {
+  run env KEYLEASE_EXPECTED_WASM_HASH="$OTHER_HASH" STUB_WASM_HASH="$ZERO_HASH" \
+    "$SCRIPT" --env-file "$ENV_FILE"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"FAIL wasm_hash"* ]]
+  [[ "$output" == *"expected: $OTHER_HASH"* ]]
+  [[ "$output" == *"observed: $ZERO_HASH"* ]]
+  [[ "$output" == *"1 failed"* ]]
+}
+
+@test "fails wasm_hash check when stellar contract info hash errors" {
+  run env KEYLEASE_EXPECTED_WASM_HASH="$OTHER_HASH" STUB_FAIL_INFO_HASH=1 \
+    "$SCRIPT" --env-file "$ENV_FILE"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"FAIL wasm_hash"* ]]
+  [[ "$output" == *"expected: $OTHER_HASH"* ]]
 }
