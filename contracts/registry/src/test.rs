@@ -7815,3 +7815,365 @@ fn test_caps_apply_in_base_units_across_decimals_and_sac() {
     }
 >>>>>>> 8c79cb8 (test(registry,mock_token): add 6, 7, 18 decimal SEP-41 and SAC test matrix (#315))
 }
+
+// ---------------------------------------------------------------------------
+// Differential test: quote_lease vs create_lease
+// ---------------------------------------------------------------------------
+
+/// Deterministic SplitMix64 PRNG so randomized differential tests need no
+/// external crate and remain reproducible across runs.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn gen_range(&mut self, upper_exclusive: u64) -> u64 {
+        self.next_u64() % upper_exclusive
+    }
+}
+
+#[derive(Default)]
+struct QuoteDiffCoverage {
+    valid: usize,
+    invalid_calls: usize,
+    invalid_duration: usize,
+    duration_too_long: usize,
+    service_not_found: usize,
+    service_inactive: usize,
+    invalid_rate: usize,
+    deposit_too_large: usize,
+    overflow: usize,
+}
+
+impl QuoteDiffCoverage {
+    fn record_error(&mut self, err: Error) {
+        match err {
+            Error::InvalidCalls => self.invalid_calls += 1,
+            Error::InvalidDuration => self.invalid_duration += 1,
+            Error::DurationTooLong => self.duration_too_long += 1,
+            Error::ServiceNotFound => self.service_not_found += 1,
+            Error::ServiceInactive => self.service_inactive += 1,
+            Error::InvalidRate => self.invalid_rate += 1,
+            Error::DepositTooLarge => self.deposit_too_large += 1,
+            Error::Overflow => self.overflow += 1,
+            other => panic!("unexpected error in differential quote/create test: {other:?}"),
+        }
+    }
+}
+
+fn verify_quote_create_equivalence(
+    env: &Env,
+    ctx: &Ctx,
+    service_id: u64,
+    requested_calls: u32,
+    duration_secs: u64,
+    ledger_time: u64,
+    coverage: &mut QuoteDiffCoverage,
+    case_idx: usize,
+) {
+    env.ledger().set_timestamp(ledger_time);
+
+    let leases_before = ctx.registry.lease_count();
+    let services_before = ctx.registry.service_count();
+    let consumer_bal_before = ctx.token.balance(&ctx.consumer);
+    let registry_bal_before = ctx.token.balance(&ctx.registry_id());
+    let service_key = DataKey::Service(service_id);
+    let service_exists = env.as_contract(&ctx.registry_id(), || {
+        env.storage().persistent().has(&service_key)
+    });
+    let service_ttl_before =
+        service_exists.then(|| persistent_ttl(env, &ctx.registry_id(), &service_key));
+    let next_lease_key = DataKey::Lease(leases_before + 1);
+    let next_lease_existed_before = env.as_contract(&ctx.registry_id(), || {
+        env.storage().persistent().has(&next_lease_key)
+    });
+
+    let quote_res = ctx
+        .registry
+        .try_quote_lease(&service_id, &requested_calls, &duration_secs);
+
+    // `quote_lease` must be a pure read: no new leases, no counter bump, no
+    // balance change, no events, and no TTL extension on the service entry.
+    assert_eq!(
+        ctx.registry.lease_count(),
+        leases_before,
+        "case {case_idx}: quote_lease mutated lease_count"
+    );
+    assert_eq!(
+        ctx.registry.service_count(),
+        services_before,
+        "case {case_idx}: quote_lease mutated service_count"
+    );
+    assert_eq!(
+        ctx.token.balance(&ctx.consumer),
+        consumer_bal_before,
+        "case {case_idx}: quote_lease mutated consumer balance"
+    );
+    assert_eq!(
+        ctx.token.balance(&ctx.registry_id()),
+        registry_bal_before,
+        "case {case_idx}: quote_lease mutated registry balance"
+    );
+    assert!(
+        env.events().all().events().is_empty(),
+        "case {case_idx}: quote_lease emitted events"
+    );
+    let next_lease_existed_after = env.as_contract(&ctx.registry_id(), || {
+        env.storage().persistent().has(&next_lease_key)
+    });
+    assert_eq!(
+        next_lease_existed_after, next_lease_existed_before,
+        "case {case_idx}: quote_lease wrote a lease storage entry"
+    );
+    if let Some(ttl_before) = service_ttl_before {
+        let ttl_after = persistent_ttl(env, &ctx.registry_id(), &service_key);
+        assert_eq!(
+            ttl_after, ttl_before,
+            "case {case_idx}: quote_lease changed service TTL"
+        );
+    }
+
+    match quote_res {
+        Ok(Ok(quote)) => {
+            coverage.valid += 1;
+            // Ensure consumer holds enough tokens so valid quotes test
+            // deposit/expiry equivalence rather than test-setup poverty.
+            let current_bal = ctx.token.balance(&ctx.consumer);
+            if current_bal < quote.locked_deposit {
+                ctx.token
+                    .mint(&ctx.consumer, &(quote.locked_deposit - current_bal));
+            }
+            let bal_pre_create = ctx.token.balance(&ctx.consumer);
+
+            let lease_id = ctx.registry.create_lease(
+                &ctx.consumer,
+                &service_id,
+                &requested_calls,
+                &duration_secs,
+            );
+            let lease = ctx.registry.get_lease(&lease_id);
+
+            assert_eq!(
+                lease.locked_deposit, quote.locked_deposit,
+                "case {case_idx}: quoted deposit != created lease locked_deposit"
+            );
+            assert_eq!(
+                lease.expires_at, quote.expires_at,
+                "case {case_idx}: quoted expiry != created lease expires_at"
+            );
+            assert_eq!(
+                lease.allocated_calls, requested_calls,
+                "case {case_idx}: allocated_calls mismatch"
+            );
+            assert_eq!(
+                ctx.token.balance(&ctx.consumer),
+                bal_pre_create - quote.locked_deposit,
+                "case {case_idx}: consumer debit != quoted deposit"
+            );
+        }
+        Err(Ok(expected_err)) => {
+            coverage.record_error(expected_err);
+            let create_res = ctx.registry.try_create_lease(
+                &ctx.consumer,
+                &service_id,
+                &requested_calls,
+                &duration_secs,
+            );
+            assert_eq!(
+                create_res,
+                Err(Ok(expected_err)),
+                "case {case_idx}: create_lease error diverged from quote_lease \
+                 (service={service_id}, calls={requested_calls}, duration={duration_secs}, now={ledger_time})"
+            );
+            assert_eq!(
+                ctx.registry.lease_count(),
+                leases_before,
+                "case {case_idx}: failed create_lease bumped lease_count"
+            );
+        }
+        other => panic!("case {case_idx}: unexpected quote_lease outcome: {other:?}"),
+    }
+}
+
+#[test]
+fn test_differential_quote_lease_matches_create_lease_over_randomized_inputs() {
+    const SEED: u64 = 0x5EED_0316_2026_0001;
+    let mut rng = SplitMix64(SEED);
+
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+
+    // Register services covering rate boundaries plus randomized rates.
+    let mut service_ids: [u64; 18] = [0; 18];
+    let fixed_rates: [i128; 8] = [
+        1,
+        2,
+        100,
+        10_001,
+        MAX_RATE_PER_CALL / 2,
+        MAX_RATE_PER_CALL / 2 + 1,
+        MAX_RATE_PER_CALL - 1,
+        MAX_RATE_PER_CALL,
+    ];
+    for (idx, rate) in fixed_rates.iter().enumerate() {
+        service_ids[idx] = register_service_at(&env, &ctx, *rate);
+    }
+    for slot in service_ids.iter_mut().skip(8).take(6) {
+        let random_rate = 1 + (rng.gen_range(MAX_RATE_PER_CALL as u64) as i128);
+        *slot = register_service_at(&env, &ctx, random_rate);
+    }
+
+    // Inactive service.
+    let inactive_id = register_service_at(&env, &ctx, 1_000);
+    ctx.registry
+        .set_service_active(&ctx.provider, &inactive_id, &false);
+    service_ids[14] = inactive_id;
+
+    // Seed two edge-case services in storage (zero rate & overflowing rate) to
+    // verify `InvalidRate` and `checked_mul` `Overflow` parity as well.
+    let zero_rate_id = register_service_at(&env, &ctx, 1);
+    let overflow_rate_id = register_service_at(&env, &ctx, 1);
+    env.as_contract(&ctx.registry_id(), || {
+        let mut zero_svc: Service = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Service(zero_rate_id))
+            .unwrap();
+        zero_svc.rate_per_call = 0;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Service(zero_rate_id), &zero_svc);
+
+        let mut overflow_svc: Service = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Service(overflow_rate_id))
+            .unwrap();
+        overflow_svc.rate_per_call = i128::MAX;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Service(overflow_rate_id), &overflow_svc);
+    });
+    service_ids[15] = zero_rate_id;
+    service_ids[16] = overflow_rate_id;
+    // Unknown service id.
+    service_ids[17] = 999_999;
+
+    let mut coverage = QuoteDiffCoverage::default();
+
+    // First check deterministic boundary combinations explicitly, then 220 seeded
+    // randomized cases mixing boundaries and uniform samples.
+    let explicit_cases: [(u64, u32, u64, u64); 12] = [
+        (service_ids[0], 0, 3_600, 1_000),
+        (service_ids[0], 10, 0, 1_000),
+        (service_ids[0], 10, MAX_LEASE_DURATION_SECS + 1, 1_000),
+        (service_ids[0], 10, MAX_LEASE_DURATION_SECS, 1_000),
+        (service_ids[14], 10, 3_600, 1_000),
+        (service_ids[17], 10, 3_600, 1_000),
+        (service_ids[15], 10, 3_600, 1_000),
+        (service_ids[16], 2, 3_600, 1_000),
+        (service_ids[3], 99_990_001, 3_600, 1_000),
+        (service_ids[7], 1, 3_600, 1_000),
+        (service_ids[7], 2, 3_600, 1_000),
+        (service_ids[0], 1, 1, u64::MAX),
+    ];
+    for (idx, &(sid, calls, duration, now)) in explicit_cases.iter().enumerate() {
+        verify_quote_create_equivalence(&env, &ctx, sid, calls, duration, now, &mut coverage, idx);
+    }
+
+    for i in 0..220usize {
+        let sid = service_ids[rng.gen_range(service_ids.len() as u64) as usize];
+        let calls = match rng.gen_range(6) {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            3 => u32::MAX,
+            4 => 1 + (rng.gen_range(10_000) as u32),
+            _ => 1 + (rng.next_u64() as u32),
+        };
+        let duration = match rng.gen_range(6) {
+            0 => 0,
+            1 => 1,
+            2 => MAX_LEASE_DURATION_SECS,
+            3 => MAX_LEASE_DURATION_SECS + 1,
+            4 => 1 + rng.gen_range(MAX_LEASE_DURATION_SECS),
+            _ => 1 + rng.gen_range(MAX_LEASE_DURATION_SECS * 2),
+        };
+        let now = match rng.gen_range(5) {
+            0 => 0,
+            1 => u64::MAX - MAX_LEASE_DURATION_SECS,
+            2 => u64::MAX - (rng.gen_range(MAX_LEASE_DURATION_SECS) + 1),
+            3 => u64::MAX,
+            _ => rng.gen_range(10_000_000),
+        };
+        verify_quote_create_equivalence(
+            &env,
+            &ctx,
+            sid,
+            calls,
+            duration,
+            now,
+            &mut coverage,
+            explicit_cases.len() + i,
+        );
+    }
+
+    assert!(coverage.valid > 0, "expected valid quote/create cases");
+    assert!(coverage.invalid_calls > 0, "expected InvalidCalls cases");
+    assert!(
+        coverage.invalid_duration > 0,
+        "expected InvalidDuration cases"
+    );
+    assert!(
+        coverage.duration_too_long > 0,
+        "expected DurationTooLong cases"
+    );
+    assert!(
+        coverage.service_not_found > 0,
+        "expected ServiceNotFound cases"
+    );
+    assert!(
+        coverage.service_inactive > 0,
+        "expected ServiceInactive cases"
+    );
+    assert!(coverage.invalid_rate > 0, "expected InvalidRate cases");
+    assert!(
+        coverage.deposit_too_large > 0,
+        "expected DepositTooLarge cases"
+    );
+    assert!(coverage.overflow > 0, "expected Overflow cases");
+
+    // Also verify TokenNotSet parity over randomized valid-shape inputs when no
+    // escrow token is configured on the registry.
+    let no_token_env = Env::default();
+    no_token_env.mock_all_auths();
+    let admin = Address::generate(&no_token_env);
+    let provider = Address::generate(&no_token_env);
+    let consumer = Address::generate(&no_token_env);
+    let registry_id = no_token_env.register(KeyLeaseRegistry, ());
+    let registry = KeyLeaseRegistryClient::new(&no_token_env, &registry_id);
+    registry.init(&admin);
+    let sid = registry.register_service(&provider, &RATE, &endpoint_hash(&no_token_env));
+
+    for _ in 0..15 {
+        let calls = 1 + (rng.gen_range(500) as u32);
+        let duration = 1 + rng.gen_range(MAX_LEASE_DURATION_SECS);
+        let now = rng.gen_range(10_000_000);
+        no_token_env.ledger().set_timestamp(now);
+        assert_eq!(
+            registry.try_quote_lease(&sid, &calls, &duration),
+            Err(Ok(Error::TokenNotSet))
+        );
+        assert_eq!(
+            registry.try_create_lease(&consumer, &sid, &calls, &duration),
+            Err(Ok(Error::TokenNotSet))
+        );
+    }
+}
