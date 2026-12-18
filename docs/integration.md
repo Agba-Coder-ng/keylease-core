@@ -494,12 +494,53 @@ Options:
 
 - `--rpc-url <URL>`: Soroban RPC endpoint (default: `https://soroban-testnet.stellar.org`).
 - `--contract-id <ID>`: The KeyLease registry contract address (`C...`).
-- `--start-ledger <N>`: Ledger sequence number to start indexing from.
-- `--ledger-file <PATH>`: Path to persist the JSON lease ledger (default: `lease_ledger.json`).
+- `--start-ledger <N>`: Ledger sequence number to start indexing from (overrides the stored cursor).
+- `--ledger-file <PATH>`: Path to persist the JSON checkpoint and lease ledger (default: `lease_ledger.json`).
 - `--poll-interval <SECS>`: Interval between RPC polls in seconds (default: 5).
 - `--once`: Run a single poll cycle and exit.
+- `--reset`: Ignore any existing checkpoint file and start from scratch.
 - `--fixture <PATH>`: Offline mode: replay a JSON array of `getEvents` event
   responses without network access.
+
+#### Checkpoint Format, Resuming and Resetting State
+
+The indexer persists its projection and cursor atomically (write-to-temp-file plus
+rename) to `--ledger-file` (or `KEYLEASE_LEDGER_PATH`, default `lease_ledger.json`):
+
+```json
+{
+  "checkpoint_version": 1,
+  "leases": {
+    "42": {
+      "lease_id": 42,
+      "service_id": 1,
+      "consumer": "G...",
+      "allocated_calls": 100,
+      "used_calls": 80,
+      "expires_at": 1735689600,
+      "locked_deposit": 100000000,
+      "settled": true,
+      "provider": "G...",
+      "payout": 80000000,
+      "refund": 20000000,
+      "created_ledger": 5819000,
+      "settled_ledger": 5819120
+    }
+  },
+  "last_indexed_ledger": 5819120
+}
+```
+
+- **Missing file:** on first run, a missing checkpoint starts an empty ledger at
+  `--start-ledger` (default `0`).
+- **Resuming:** when `--start-ledger` is omitted and `last_indexed_ledger > 0`,
+  the indexer automatically resumes from `last_indexed_ledger + 1` so restarts
+  do not reprocess old ledgers.
+- **Corrupt or empty file:** the indexer fails closed with an error naming the
+  file instead of silently discarding escrow records. Back up or delete the
+  file, or pass `--reset` to re-index from scratch.
+- **Resetting state:** delete `lease_ledger.json` (or run with `--reset` and an
+  explicit `--start-ledger <LEDGER_SEQUENCE>`).
 
 #### Topic Layout and Filtering
 

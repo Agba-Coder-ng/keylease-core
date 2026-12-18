@@ -133,6 +133,16 @@ stellar contract invoke \
   --send=yes -- settle_lease --provider $PROVIDER --lease_id 1 --verified_calls 320
 ```
 
+The registry credits you `verified_calls × rate_per_call` and credits the rest to
+the consumer, then emits `lease_settled { lease_id, provider, verified_calls,
+payout, refund }`. Withdraw your credit with:
+
+```bash
+stellar contract invoke \
+  --id $REGISTRY --source-account provider --network testnet \
+  --send=yes -- claim --beneficiary $PROVIDER
+```
+
 That call moves no funds. It records `verified_calls × rate_per_call` as your
 payout, records the rest as the consumer's refund, and emits
 `lease_settlement_proposed { lease_id, provider, verified_calls, payout, refund,
@@ -152,6 +162,25 @@ configured recipient and the refund to the consumer.
 
 Settle with `verified_calls = 0` to propose a full refund for a lease you could
 not serve.
+
+### Require signed usage attestations
+
+If you want settlement to carry cryptographic attestation of the reported count,
+opt the service into attestation:
+
+```bash
+stellar contract invoke \
+  --id $REGISTRY --source-account provider --network testnet \
+  --send=yes -- set_service_attestor \
+     --provider $PROVIDER --service_id 1 \
+     --attestor <64_HEX_CHARS>
+```
+
+After that, `settle_lease` returns `AttestationRequired`; settle with
+`settle_lease_attested`, signing the usage attestation payload documented in the
+[contract reference](contract-reference.md#settle_lease_attested). Attestation
+mode is per service. Clear it by setting `--attestor` to none so the service
+returns to unsigned settlement.
 
 ### Settling rules
 
@@ -198,6 +227,15 @@ settled cannot be cancelled early.
 
 ## 6. Accounting
 
+`settle_lease` credits your pull-payment balance; `claim` moves it to your
+account. Nothing else pays you. Balances accumulate across leases, so you can
+settle a queue and claim once. Until you claim, the registry holds the credited
+amount on your behalf — there is no yield, and no one else can withdraw it.
+
+- **Revenue recognised:** `verified_calls × rate_per_call` per settlement,
+  published in the `lease_settled` event.
+- **Unused consumer balance:** credited to the consumer at settlement, or via
+  `revoke_expired_lease` after the 24h grace window.
 `finalize_settlement` pays you from escrow. Nothing else does. The registry never
 holds funds on your behalf after finalization, and there is no yield or custody
 to manage.

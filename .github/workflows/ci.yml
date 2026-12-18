@@ -346,6 +346,17 @@ jobs:
         run: ./scripts/sync-contract-reference.sh --check
       - uses: DavidAnson/markdownlint-cli2-action@3ce8f712b5d8f31acd8e201be6d97e3d2bb23eb7 # v25.1.0
 
+  contract-reference:
+    name: Contract Reference
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Compares exported function_v0 names in contracts/registry/abi_snapshot.json
+      # against headings and the Read-only views table in docs/contract-reference.md.
+      # jq ships on the runner.
+      - name: Check contract reference covers exported ABI
+        run: ./scripts/check-contract-reference.sh
+
   actionlint:
     name: Action Lint
     runs-on: ubuntu-latest
