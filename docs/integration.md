@@ -466,9 +466,11 @@ that is being read and not written for the length of its horizon.
 ### Runnable Event Indexer Example
 
 An example event indexer is provided in [`examples/indexer`](../examples/indexer).
-It polls Soroban RPC `getEvents` for `lease_created` and `lease_settled` contract events,
-maintains a local file-based lease ledger (`lease_ledger.json`), and prints payouts and refunds
-when leases settle.
+It polls Soroban RPC `getEvents` across every contract lifecycle event in
+`contracts/registry/src/events.rs`, maintains a local file-based projection
+(`lease_ledger.json`) of leases, services, admin/upgrade state, and emergency
+pause status, and reconciles proposals, challenges, transfers, early
+cancellations, settlements, and revocations.
 
 Because indexing relies purely on reading historical and live RPC event logs,
 **no secret keys or transaction signing are required**—any read-only identity or anonymous client
@@ -503,14 +505,21 @@ Options:
 
 The indexer matches on the contract's real event structure:
 
-- **Topic 0**: Event name symbol (`lease_created` or `lease_settled`).
-- **Topic 1**: Lease identifier (`u64`).
-- **Value**: Event data map containing:
-  - `lease_created`: `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit`.
-  - `lease_settled`: `provider`, `verified_calls`, `payout`, `protocol_fee`, `refund`.
+- **Topic 0**: Event name symbol (all 29 contract events: admin/configuration,
+  pause/unpause, upgrade/migration, service lifecycle/attestor, lease creation/
+  delegation/transfer, early cancellation, settlement proposal, challenges,
+  final settlement, and revocation).
+- **Topic 1**: `lease_id` or `service_id` (`u64`) for lease and service events;
+  admin, upgrade, and pause events carry no secondary topic.
+- **Value**: Event data map carrying `schema_version` (`0` when absent, up to
+  `1`) plus the event's typed fields.
 
-When a `lease_settled` event is observed, the indexer reconciles the stored record, updates its status
-to `Settled`, and outputs the recorded payout and refund amounts.
+Each parsed event updates the in-memory `LeaseLedger` projection deterministically:
+`lease_transferred` updates `consumer` and clears any pending cancellation
+request, `lease_settlement_proposed` and `lease_challenged` record pending and
+disputed state without marking funds finalized, and `lease_settled`,
+`lease_cancelled`, and `lease_revoked` close the lease and record final payouts
+and refunds.
 
 ## Settling
 
