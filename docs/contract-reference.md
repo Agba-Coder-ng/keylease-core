@@ -406,10 +406,17 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `set_service_active` | `(provider: Address, service_id: u64, is_active: bool) -> Result<(), Error>` | Activate or deactivate a service. |
 | `update_service` | `(provider: Address, service_id: u64, rate_per_call: i128, endpoint_hash: BytesN<32>) -> Result<(), Error>` | Update the rate_per_call and/or endpoint_hash for a service. |
 | `set_service_attestor` | `(provider: Address, service_id: u64, attestor: Option<BytesN<32>>) -> Result<(), Error>` | Opt a service into, out of, or onto a different settlement attestor. |
+| `set_service_attestors` | `(provider: Address, service_id: u64, config: Option<AttestorSet>) -> Result<(), Error>` | Configure, rotate, or clear an M-of-N threshold attestor set for a service. |
 | `create_lease` | `(consumer: Address, service_id: u64, requested_calls: u32, duration_secs: u64) -> Result<u64, Error>` | Lock a deposit and mint a time-bound lease. |
+| `create_lease_for` | `(delegate: Address, consumer: Address, service_id: u64, requested_calls: u32, duration_secs: u64) -> Result<u64, Error>` | Mint a lease for `consumer`, submitted and co-signed by `delegate`. |
+| `request_early_cancel` | `(consumer: Address, lease_id: u64) -> Result<(), Error>` | Request an early cancellation of an active lease. |
+| `withdraw_early_cancel` | `(consumer: Address, lease_id: u64) -> Result<(), Error>` | Withdraw a pending early-cancellation request. |
+| `reject_early_cancel` | `(provider: Address, lease_id: u64) -> Result<(), Error>` | Decline a pending early-cancellation request. |
+| `approve_early_cancel` | `(provider: Address, lease_id: u64, verified_calls: u32) -> Result<(), Error>` | Approve an early cancellation and release the refund immediately. |
 | `transfer_lease` | `(consumer: Address, lease_id: u64, new_consumer: Address) -> Result<(), Error>` | Transfer a lease to a new consumer, moving the access right and the refund path together. |
 | `settle_lease` | `(provider: Address, lease_id: u64, verified_calls: u32) -> Result<(), Error>` | Propose a settlement and open the consumer challenge window. |
 | `settle_lease_attested` | `(provider: Address, lease_id: u64, verified_calls: u32, attestation: UsageAttestation) -> Result<(), Error>` | Settle a lease using a signed usage attestation. |
+| `settle_lease_threshold_attested` | `(provider: Address, lease_id: u64, verified_calls: u32, attestation: ThresholdUsageAttestation) -> Result<(), Error>` | Settle a lease using an M-of-N threshold usage attestation. |
 | `finalize_settlement` | `(lease_id: u64) -> Result<(), Error>` | Release a proposed settlement after its challenge window has closed. |
 | `challenge_settlement` | `(consumer: Address, lease_id: u64, evidence_hash: BytesN<32>) -> Result<(), Error>` | Dispute a proposed settlement with an evidence hash. |
 | `cancel_challenge` | `(consumer: Address, lease_id: u64) -> Result<(), Error>` | Withdraw an active challenge, returning the settlement to `Pending`. |
@@ -428,14 +435,19 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `service_count` | `() -> u64` | Total number of services registered. |
 | `lease_count` | `() -> u64` | Total number of leases ever created. |
 | `get_service` | `(service_id: u64) -> Result<Service, Error>` | Fetch a registered service. |
+| `get_service_attestor` | `(service_id: u64) -> Option<BytesN<32>>` | Fetch the single-key settlement attestor configured for `service_id`, if any. |
+| `get_service_attestors` | `(service_id: u64) -> Option<AttestorSet>` | Fetch the M-of-N threshold attestor configuration for `service_id`, if any. |
 | `services_for_provider` | `(provider: Address, after: u32, limit: u32) -> Result<ProviderServicePage, Error>` | List the services `provider` owns, oldest first, one bounded page at a time. |
 | `get_lease` | `(lease_id: u64) -> Result<Lease, Error>` | Fetch a lease. |
 | `quote_lease` | `(service_id: u64, requested_calls: u32, duration_secs: u64) -> Result<LeaseQuote, Error>` | Predict what `KeyLeaseRegistry::create_lease` would lock, without auth or a transfer. |
 | `lease_status` | `(lease_id: u64) -> Result<LeaseStatus, Error>` | Derive the lifecycle status of a lease at the current ledger time. |
+| `service_stats` | `(service_id: u64) -> Result<ServiceStats, Error>` | Lifetime settlement totals for a service: leases settled, calls billed and tokens paid out. |
 | `remaining_calls` | `(lease_id: u64) -> Result<u32, Error>` | Number of calls still available on a lease (zero once settled/expired). |
 | `locked_balance` | `(lease_id: u64) -> Result<i128, Error>` | Escrow balance owed to a lease, in token stroops, at the current ledger time. |
 | `get_settlement` | `(lease_id: u64) -> Result<Settlement, Error>` | Fetch the settlement proposed for a lease. |
 | `is_paused` | `() -> bool` | Query whether the registry is currently paused by admin emergency action. |
+| `get_services` | `(start: u64, limit: u32) -> Result<ServicePage, Error>` | One bounded page of the service catalogue, ascending by id. |
+| `get_leases` | `(start: u64, limit: u32) -> Result<LeasePage, Error>` | One bounded page of the lease record, ascending by id. |
 <!-- END ABI_FUNCTIONS -->
 
 ---
@@ -852,6 +864,22 @@ service.
 - **Views:** `get_service_attestor(service_id)` and
   `get_service_attestors(service_id)` return the active single or threshold
   configuration without extending TTL.
+
+### `get_service_attestor`
+
+```rust
+pub fn get_service_attestor(env: Env, service_id: u64) -> Option<BytesN<32>>
+```
+
+Fetch the single-key settlement attestor configured for `service_id`, if any.
+
+### `get_service_attestors`
+
+```rust
+pub fn get_service_attestors(env: Env, service_id: u64) -> Option<AttestorSet>
+```
+
+Fetch the M-of-N threshold attestor configuration for `service_id`, if any.
 
 ---
 
@@ -1552,7 +1580,6 @@ performed one could not be used to price a read.
 | `lease_status` | `(env, lease_id: u64) -> Result<LeaseStatus, Error>` | derived status at current ledger time |
 | `remaining_calls` | `(env, lease_id: u64) -> Result<u32, Error>` | calls left; `0` once settled **or** expired |
 | `locked_balance` | `(env, lease_id: u64) -> Result<i128, Error>` | `locked_deposit`; `0` once settled |
-| `claimable_balance` | `(env, beneficiary: Address) -> i128` | pull-payment balance available to `claim` |
 | `locked_balance` | `(env, lease_id: u64) -> Result<i128, Error>` | `locked_deposit`; stays at `locked_deposit` while a settlement is pending or challenged; `0` once finalized or revoked |
 | `get_settlement` | `(env, lease_id: u64) -> Result<Settlement, Error>` | the `Settlement`, else `SettlementNotFound` |
 | `is_paused` | `(env) -> bool` | `true` while admin emergency pause blocks new commitments; absent flag reads `false` |
@@ -1614,17 +1641,6 @@ because topics are positional and indexers filter on them.
 <!-- BEGIN ABI_EVENTS -->
 | Event | Topics | Payload fields |
 | --- | --- | --- |
-| `registry_initialized` | — | `admin` |
-| `escrow_token_set` | — | `admin`, `token` |
-| `service_registered` | `service_id` | `provider`, `rate_per_call`, `endpoint_hash` |
-| `service_status_changed` | `service_id` | `provider`, `is_active` |
-| `lease_created` | `lease_id` | `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit` |
-| `lease_topped_up` | `lease_id` | `consumer`, `additional_calls`, `additional_duration_secs`, `new_expires_at`, `added_deposit` |
-| `lease_settled` | `lease_id` | `provider`, `verified_calls`, `payout`, `refund` |
-| `lease_revoked` | `lease_id` | `consumer`, `refund` |
-| `claimed` | `beneficiary` | `amount` |
-| `service_receipt_key_set` | `service_id` | `provider`, `receipt_key` |
-| `contract_upgraded` | — | `admin`, `new_wasm_hash` |
 | `registry_initialized` | — | `schema_version`, `admin` |
 | `escrow_token_set` | — | `schema_version`, `admin`, `token` |
 | `protocol_fee_set` | — | `schema_version`, `admin`, `fee_bps`, `fee_recipient` |
@@ -2018,11 +2034,11 @@ recording it there fails `cargo test`. Add a new code by appending it to
 | 46 | `FeeTooHigh` | The configured protocol fee exceeds `MAX_PROTOCOL_FEE_BPS`. |
 | 47 | `FeeRecipientNotSet` | A non-zero protocol fee requires a configured recipient. |
 | 48 | `InvalidFeeRecipient` | The registry itself cannot receive protocol fees. |
-| 49 | `InvalidAttestorConfig` | invalid threshold attestor set or bounds |
-| 50 | `InsufficientAttestations` | fewer than `threshold` signatures provided |
-| 51 | `DuplicateAttestorSignature` | duplicate signer key in threshold signatures |
-| 52 | `UnknownAttestor` | signer key is not in the service's attestor set |
-| 53 | `InvalidAttestorOrder` | threshold signatures are not strictly ascending by signer |
+| 49 | `InvalidAttestorConfig` | Invalid threshold attestor configuration (empty set, exceeds `MAX_ATTESTOR_SET_SIZE`, `threshold == 0` or `> attestors.len()`, or duplicate key in set). |
+| 50 | `InsufficientAttestations` | Fewer than `threshold` signatures were supplied for threshold attestation. |
+| 51 | `DuplicateAttestorSignature` | More than one signature from the same attestor key was supplied. |
+| 52 | `UnknownAttestor` | A signature's signer public key is not in the service's attestor set. |
+| 53 | `InvalidAttestorOrder` | Signatures are not in strictly ascending lexicographical order by signer. |
 <!-- END ABI_ERRORS -->
 
 ## Invoking with the Stellar CLI

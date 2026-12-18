@@ -108,7 +108,9 @@ PROTECTION='{
       "Secret Scan",
       "Dependency Policy",
       "Security Audit",
-      "Malware Scan"
+      "Malware Scan",
+      "Contract Reference",
+      "Indexer Example"
     ]
   },
   "enforce_admins": false,

@@ -38,7 +38,7 @@ cd "$REPO_ROOT"
 ENV_FILE=".env"
 DRY_RUN=0
 
-usage() { sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 die() { kl_die "$@"; }
 info() { kl_info "$@"; }
 
