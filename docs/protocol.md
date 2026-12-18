@@ -68,13 +68,6 @@ unknown creation time (see the [contract reference](contract-reference.md#create
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Active: create_lease<br/>(escrow rate × calls)
-    Active --> Active: top_up_lease<br/>(+calls / +time)
-    Active --> Expired: now ≥ expires_at
-    Active --> Settled: settle_lease<br/>(verified_calls == allocated_calls)
-    Expired --> Settled: settle_lease / settle_leases<br/>(provider, within grace)
-    Expired --> Settled: revoke_expired_lease<br/>(consumer, after 24h grace)
-    Settled --> [*]: claim<br/>(provider + consumer)
     [*] --> Active: create_lease / create_lease_for<br/>(escrow rate × calls)
     Active --> Expired: now ≥ expires_at
     Active --> SettlementPending: settle_lease<br/>(verified_calls == allocated_calls)
@@ -161,40 +154,24 @@ The second clause is the "consumer got what it paid for" fast path: if every
 allocated call was consumed, the provider should not have to wait for expiry to
 be paid.
 
-A lease can be extended before it expires with `top_up_lease`. Additional calls
-are priced from the lease's own rate snapshot (`locked_deposit /
-allocated_calls`), never from a current price, so in-flight access is never
-repriced. `used_calls` is preserved and the new expiry may not exceed 30 days
-from now.
+### Two-phase settlement
 
-### Settlement is a pull payment
-
-Neither settlement nor revocation transfers tokens inline. They persist the
-transition and **credit a claimable balance**: the provider is credited
-`verified_calls × rate_per_call`, the consumer the remainder (or the full
-deposit on revocation). Each beneficiary withdraws with `claim`, and balances
-accumulate across leases. A claim removes the entry before the SEP-41 transfer,
-which makes repeated claims and re-entrant tokens fail with `NothingToClaim`.
-
-This keeps every money-out path independent of the settlement shape, lets a
-provider batch up to 20 settlements in one call (`settle_leases`), and means a
-failure in a beneficiary's token account cannot block another beneficiary's
-payout.
-
-### Optional signed usage receipts
-
-By default the provider is trusted to report `verified_calls`. A provider can
-opt a service into a stronger mode with `set_service_receipt_key`: settlement
-must then be submitted through `settle_lease_with_receipt` with an ed25519
-signature over the receipt domain, this contract's address, the lease id, the
-service id and the reported call count. The binding rejects receipts moved to
-another lease, service or deployment, and a settled lease rejects replays.
-Clearing the key (`None`) restores the default unsigned mode.
-Settlement itself does not pay out. It writes a `Settlement` entry with
+Settlement itself does not pay out. `settle_lease` derives the rate from the
+lease's own `locked_deposit / allocated_calls`, so a later `update_service`
+never reprices an existing lease. It writes a `Settlement` entry with
 `state = Pending` and `challengeable_until = now + CHALLENGE_WINDOW_SECS`
 (24 hours). During that window the consumer may challenge the reported call
 count with an evidence commitment; otherwise anyone can call
-`finalize_settlement` once the window closes.
+`finalize_settlement` once the window closes to release the provider payout, the
+protocol fee and the consumer refund.
+
+### Optional signed usage attestations
+
+By default the provider is trusted to report `verified_calls`. A provider can
+opt a service into a stronger mode with `set_service_attestor`: settlement must
+then be submitted through `settle_lease_attested` with an ed25519 signature over
+`usage_attestation_message`, which binds the lease id, service id and reported
+call count. Clearing the attestor (`None`) restores the default unsigned mode.
 
 ### The consumer challenge window
 
@@ -362,16 +339,14 @@ spans a contract upgrade stays decodable (see
 | `service_registered` | `service_id` | `provider`, `rate_per_call`, `endpoint_hash` |
 | `service_status_changed` | `service_id` | `provider`, `is_active` |
 | `lease_created` | `lease_id` | `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit` |
-| `lease_topped_up` | `lease_id` | `consumer`, `additional_calls`, `additional_duration_secs`, `new_expires_at`, `added_deposit` |
 | `lease_settled` | `lease_id` | `provider`, `verified_calls`, `payout`, `refund` |
 | `lease_revoked` | `lease_id` | `consumer`, `refund` |
-| `claimed` | `beneficiary` | `amount` |
-| `service_receipt_key_set` | `service_id` | `provider`, `receipt_key` |
 | `contract_upgraded` | — | `admin`, `new_wasm_hash` |
 | `registry_initialized` | — | `schema_version`, `admin` |
 | `escrow_token_set` | — | `schema_version`, `admin`, `token` |
 | `service_registered` | `service_id` | `schema_version`, `provider`, `rate_per_call`, `endpoint_hash` |
 | `service_status_changed` | `service_id` | `schema_version`, `provider`, `is_active` |
+| `service_rate_updated` | `service_id` | `schema_version`, `provider`, `rate_per_call`, `endpoint_hash` |
 | `lease_created` | `lease_id` | `schema_version`, `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit` |
 | `lease_transferred` | `lease_id` | `schema_version`, `from`, `to` |
 | `lease_settlement_proposed` | `lease_id` | `schema_version`, `provider`, `verified_calls`, `payout`, `refund`, `challengeable_until` |

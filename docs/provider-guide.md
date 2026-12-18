@@ -163,38 +163,24 @@ configured recipient and the refund to the consumer.
 Settle with `verified_calls = 0` to propose a full refund for a lease you could
 not serve.
 
-### Settle a queue in one transaction
-
-`settle_leases` settles up to `MAX_BATCH_SETTLE = 20` leases you own. It is
-all-or-nothing: if any lease is invalid the whole call reverts.
-
-```bash
-stellar contract invoke \
-  --id $REGISTRY --source-account provider --network testnet \
-  --send=yes -- settle_leases \
-     --provider $PROVIDER \
-     --settlements '[[1,320],[2,500]]'
-```
-
-### Require signed usage receipts
+### Require signed usage attestations
 
 If you want settlement to carry cryptographic attestation of the reported count,
-opt the service into receipts:
+opt the service into attestation:
 
 ```bash
 stellar contract invoke \
   --id $REGISTRY --source-account provider --network testnet \
-  --send=yes -- set_service_receipt_key \
+  --send=yes -- set_service_attestor \
      --provider $PROVIDER --service_id 1 \
-     --receipt_key <64_HEX_CHARS>
+     --attestor <64_HEX_CHARS>
 ```
 
-After that, `settle_lease` returns `ReceiptRequired`; settle with
-`settle_lease_with_receipt`, signing the 101-byte payload documented in the
-[contract reference](contract-reference.md#settle_lease_with_receipt). Receipt
-mode is per service and batch settlement is unavailable for it. Pass
-`--receipt_key` with an empty value (or clear it with the CLI's option syntax) to
-return to unsigned settlement.
+After that, `settle_lease` returns `AttestationRequired`; settle with
+`settle_lease_attested`, signing the usage attestation payload documented in the
+[contract reference](contract-reference.md#settle_lease_attested). Attestation
+mode is per service. Clear it by setting `--attestor` to none so the service
+returns to unsigned settlement.
 
 ### Settling rules
 
