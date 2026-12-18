@@ -100,6 +100,9 @@ mod test;
 mod test_abi;
 
 #[cfg(test)]
+mod test_ed25519;
+
+#[cfg(test)]
 mod test_wasm;
 
 use soroban_sdk::{contract, contractimpl, token, Address, Bytes, BytesN, Env, String};
@@ -111,14 +114,15 @@ pub use crate::events::{
     LeaseCancellationRequested, LeaseCancellationWithdrawn, LeaseCancelled,
     LeaseChallengeCancelled, LeaseChallengeResolved, LeaseChallenged, LeaseCreated, LeaseDelegated,
     LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferred, ProtocolFeeSet,
-    RegistryInitialized, SchemaMigrated, ServiceAttestorSet, ServiceRateUpdated, ServiceRegistered,
-    ServiceStatusChanged, UpgradeCancelled, UpgradeProposed, EVENT_SCHEMA_VERSION,
+    RegistryInitialized, SchemaMigrated, ServiceAttestorSet, ServiceAttestorsSet,
+    ServiceRateUpdated, ServiceRegistered, ServiceStatusChanged, UpgradeCancelled, UpgradeProposed,
+    EVENT_SCHEMA_VERSION,
 };
 pub use crate::storage::SCHEMA_VERSION;
 pub use crate::types::{
-    CancelRequest, Lease, LeasePage, LeaseQuote, LeaseStatus, PendingAdminTransfer, PendingUpgrade,
-    ProviderServicePage, Service, ServicePage, ServiceStats, Settlement, SettlementFee,
-    SettlementState, UsageAttestation,
+    AttestorSet, AttestorSignature, CancelRequest, Lease, LeasePage, LeaseQuote, LeaseStatus,
+    PendingAdminTransfer, PendingUpgrade, ProviderServicePage, Service, ServicePage, ServiceStats,
+    Settlement, SettlementFee, SettlementState, ThresholdUsageAttestation, UsageAttestation,
 };
 
 // On-chain contract metadata, readable from the ledger without the source.
@@ -224,6 +228,10 @@ pub const MAX_RATE_PER_CALL: i128 = MAX_LEASE_DEPOSIT;
 /// silently clamped, so a caller cannot mistake a truncated page for the whole
 /// answer.
 pub const MAX_PAGE_SIZE: u32 = 100;
+
+/// Maximum number of Ed25519 public keys permitted in a threshold
+/// [`AttestorSet`], bounding on-chain validation and signature verification.
+pub const MAX_ATTESTOR_SET_SIZE: u32 = 16;
 
 /// Domain separator prefixed to every usage-attestation message.
 ///
@@ -890,6 +898,48 @@ impl KeyLeaseRegistry {
         Ok(())
     }
 
+    /// Configure, rotate, or clear an M-of-N threshold attestor set for a service.
+    /// Only the owning provider may call this.
+    ///
+    /// When `Some(config)` is set, settling any unsettled lease of this service
+    /// requires at least `config.threshold` distinct valid Ed25519 signatures
+    /// from keys in `config.attestors` via
+    /// [`KeyLeaseRegistry::settle_lease_threshold_attested`]. Both plain
+    /// [`KeyLeaseRegistry::settle_lease`] and single-key
+    /// [`KeyLeaseRegistry::settle_lease_attested`] fail with
+    /// `AttestationRequired`.
+    ///
+    /// Rotating or clearing the set takes effect immediately for every unsettled
+    /// lease of the service. Passing `None` clears the threshold requirement.
+    pub fn set_service_attestors(
+        env: Env,
+        provider: Address,
+        service_id: u64,
+        config: Option<AttestorSet>,
+    ) -> Result<(), Error> {
+        provider.require_auth();
+        storage::check_schema(&env)?;
+
+        let service = storage::get_service(&env, service_id)?;
+        if service.provider != provider {
+            return Err(Error::Unauthorized);
+        }
+
+        if let Some(ref cfg) = config {
+            validate_attestor_set(cfg)?;
+        }
+
+        storage::set_service_attestors(&env, service_id, config.as_ref());
+        ServiceAttestorsSet {
+            service_id,
+            schema_version: EVENT_SCHEMA_VERSION,
+            provider,
+            config,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------
     // Leases
     // -----------------------------------------------------------------------
@@ -1241,7 +1291,9 @@ impl KeyLeaseRegistry {
         storage::check_schema(&env)?;
 
         let lease = storage::get_lease(&env, lease_id)?;
-        if storage::get_service_attestor(&env, lease.service_id).is_some() {
+        if storage::get_service_attestor(&env, lease.service_id).is_some()
+            || storage::get_service_attestors(&env, lease.service_id).is_some()
+        {
             return Err(Error::AttestationRequired);
         }
 
@@ -1273,6 +1325,31 @@ impl KeyLeaseRegistry {
 
         let lease = storage::get_lease(&env, lease_id)?;
         verify_attestation(&env, &lease, verified_calls, &attestation)?;
+
+        Self::_settle_lease_body(env, provider, lease, verified_calls)
+    }
+
+    /// Settle a lease using an M-of-N threshold usage attestation. Requires
+    /// provider auth.
+    ///
+    /// Requires at least `threshold` distinct valid Ed25519 signatures over
+    /// [`usage_attestation_message`] from keys in the service's registered
+    /// [`AttestorSet`], supplied in strictly ascending lexicographical order by
+    /// `signer`. Rejects insufficient counts (`InsufficientAttestations`),
+    /// duplicate signers (`DuplicateAttestorSignature`), keys outside the set
+    /// (`UnknownAttestor`), and out-of-order signers (`InvalidAttestorOrder`).
+    pub fn settle_lease_threshold_attested(
+        env: Env,
+        provider: Address,
+        lease_id: u64,
+        verified_calls: u32,
+        attestation: ThresholdUsageAttestation,
+    ) -> Result<(), Error> {
+        provider.require_auth();
+        storage::check_schema(&env)?;
+
+        let lease = storage::get_lease(&env, lease_id)?;
+        verify_threshold_attestation(&env, &lease, verified_calls, &attestation)?;
 
         Self::_settle_lease_body(env, provider, lease, verified_calls)
     }
@@ -1884,6 +1961,18 @@ impl KeyLeaseRegistry {
         storage::get_settlement(&env, lease_id)
     }
 
+    /// Fetch the single-key settlement attestor configured for `service_id`,
+    /// if any. Pure read: extends no TTL.
+    pub fn get_service_attestor(env: Env, service_id: u64) -> Option<BytesN<32>> {
+        storage::get_service_attestor(&env, service_id)
+    }
+
+    /// Fetch the M-of-N threshold attestor configuration for `service_id`, if
+    /// any. Pure read: extends no TTL.
+    pub fn get_service_attestors(env: Env, service_id: u64) -> Option<AttestorSet> {
+        storage::get_service_attestors(&env, service_id)
+    }
+
     /// Query whether the registry is currently paused by admin emergency action.
     ///
     /// An upgraded deployment that has never called `pause` reports `false`.
@@ -2147,10 +2236,16 @@ fn verify_attestation(
         return Err(Error::AttestationMismatch);
     }
 
-    // Check that the service has an attestor configured.
-    #[allow(clippy::needless_borrow)]
-    let attestor = storage::get_service_attestor(&env, lease.service_id)
-        .ok_or(Error::AttestorNotConfigured)?;
+    // Check that the service has a single attestor configured.
+    let attestor = match storage::get_service_attestor(env, lease.service_id) {
+        Some(attestor) => attestor,
+        None => {
+            if storage::get_service_attestors(env, lease.service_id).is_some() {
+                return Err(Error::AttestationRequired);
+            }
+            return Err(Error::AttestorNotConfigured);
+        }
+    };
 
     // Bind the structural checks above to the configured public key. The host
     // crypto primitive aborts the invocation when the signature is invalid,
@@ -2164,6 +2259,136 @@ fn verify_attestation(
     );
     env.crypto()
         .ed25519_verify(&attestor, &message, &attestation.signature);
+
+    Ok(())
+}
+
+/// Validate an M-of-N [`AttestorSet`] configuration.
+fn validate_attestor_set(config: &AttestorSet) -> Result<(), Error> {
+    let len = config.attestors.len();
+    if len == 0 || len > MAX_ATTESTOR_SET_SIZE {
+        return Err(Error::InvalidAttestorConfig);
+    }
+    if config.threshold == 0 || config.threshold > len {
+        return Err(Error::InvalidAttestorConfig);
+    }
+    for i in 0..len {
+        let ki = config
+            .attestors
+            .get(i)
+            .ok_or(Error::InvalidAttestorConfig)?
+            .to_array();
+        for j in (i + 1)..len {
+            let kj = config
+                .attestors
+                .get(j)
+                .ok_or(Error::InvalidAttestorConfig)?
+                .to_array();
+            if ki == kj {
+                return Err(Error::InvalidAttestorConfig);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Return `true` if `target` is present in `attestors`.
+fn contains_attestor(attestors: &soroban_sdk::Vec<BytesN<32>>, target: &[u8; 32]) -> bool {
+    let len = attestors.len();
+    for i in 0..len {
+        if let Some(key) = attestors.get(i) {
+            if &key.to_array() == target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Verify an M-of-N [`ThresholdUsageAttestation`] for `lease` and `verified_calls`.
+fn verify_threshold_attestation(
+    env: &Env,
+    lease: &Lease,
+    verified_calls: u32,
+    attestation: &ThresholdUsageAttestation,
+) -> Result<(), Error> {
+    if env.ledger().timestamp() > attestation.valid_until {
+        return Err(Error::AttestationStale);
+    }
+    if attestation.lease_id != lease.lease_id {
+        return Err(Error::AttestationMismatch);
+    }
+    if attestation.service_id != lease.service_id {
+        return Err(Error::AttestationMismatch);
+    }
+    if attestation.verified_calls != verified_calls {
+        return Err(Error::AttestationMismatch);
+    }
+
+    let config = storage::get_service_attestors(env, lease.service_id)
+        .ok_or(Error::AttestorNotConfigured)?;
+
+    let sig_count = attestation.signatures.len();
+    if sig_count > MAX_ATTESTOR_SET_SIZE {
+        return Err(Error::InvalidAttestorConfig);
+    }
+
+    // Reject duplicate signers before checking count or ordering so repeated keys
+    // (including non-adjacent ones) consistently fail with DuplicateAttestorSignature.
+    for i in 0..sig_count {
+        let si = attestation
+            .signatures
+            .get(i)
+            .ok_or(Error::InvalidAttestorConfig)?;
+        let ki = si.signer.to_array();
+        for j in (i + 1)..sig_count {
+            let sj = attestation
+                .signatures
+                .get(j)
+                .ok_or(Error::InvalidAttestorConfig)?;
+            if ki == sj.signer.to_array() {
+                return Err(Error::DuplicateAttestorSignature);
+            }
+        }
+    }
+
+    if sig_count < config.threshold {
+        return Err(Error::InsufficientAttestations);
+    }
+
+    let mut prev_signer: Option<[u8; 32]> = None;
+    for i in 0..sig_count {
+        let entry = attestation
+            .signatures
+            .get(i)
+            .ok_or(Error::InvalidAttestorConfig)?;
+        let signer_bytes = entry.signer.to_array();
+        if !contains_attestor(&config.attestors, &signer_bytes) {
+            return Err(Error::UnknownAttestor);
+        }
+        if let Some(prev) = prev_signer {
+            if signer_bytes <= prev {
+                return Err(Error::InvalidAttestorOrder);
+            }
+        }
+        prev_signer = Some(signer_bytes);
+    }
+
+    let message = usage_attestation_message(
+        env,
+        attestation.lease_id,
+        attestation.service_id,
+        attestation.verified_calls,
+        attestation.valid_until,
+    );
+    for i in 0..sig_count {
+        let entry = attestation
+            .signatures
+            .get(i)
+            .ok_or(Error::InvalidAttestorConfig)?;
+        env.crypto()
+            .ed25519_verify(&entry.signer, &message, &entry.signature);
+    }
 
     Ok(())
 }
