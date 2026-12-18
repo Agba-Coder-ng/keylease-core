@@ -25,10 +25,10 @@ use crate::storage::{
 use crate::test_wasm::UPGRADE_TEST_WASM;
 use crate::types::{Service, ServiceStats, UsageAttestation};
 use crate::{
-    Error, KeyLeaseRegistry, KeyLeaseRegistryClient, Lease, LeaseStatus, PendingAdminTransfer,
-    SettlementState, ADMIN_TRANSFER_WINDOW_SECS, CHALLENGE_WINDOW_SECS, MAX_LEASE_DEPOSIT,
-    MAX_LEASE_DURATION_SECS, MAX_PAGE_SIZE, MAX_PROTOCOL_FEE_BPS, MAX_RATE_PER_CALL,
-    SCHEMA_VERSION, UPGRADE_DELAY_SECS,
+    usage_attestation_message, Error, KeyLeaseRegistry, KeyLeaseRegistryClient, Lease, LeaseStatus,
+    PendingAdminTransfer, SettlementState, ADMIN_TRANSFER_WINDOW_SECS, ATTESTATION_DOMAIN,
+    ATTESTATION_MESSAGE_LEN, CHALLENGE_WINDOW_SECS, MAX_LEASE_DEPOSIT, MAX_LEASE_DURATION_SECS,
+    MAX_PAGE_SIZE, MAX_PROTOCOL_FEE_BPS, MAX_RATE_PER_CALL, SCHEMA_VERSION, UPGRADE_DELAY_SECS,
 };
 
 /// Per-call rate used across the tests.
@@ -6809,4 +6809,217 @@ fn test_paused_contract_still_releases_settlement_and_revocation_refunds() {
         ctx.token.balance(&ctx.consumer),
         consumer_before + RATE * 6 + RATE * 10
     );
+}
+
+// ---------------------------------------------------------------------------
+// Usage attestation message codec (#317)
+// ---------------------------------------------------------------------------
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        (self.next_u64() >> 32) as u32
+    }
+}
+
+fn attestation_message_bytes(
+    env: &Env,
+    lease_id: u64,
+    service_id: u64,
+    verified_calls: u32,
+    valid_until: u64,
+) -> [u8; ATTESTATION_MESSAGE_LEN] {
+    let msg = usage_attestation_message(env, lease_id, service_id, verified_calls, valid_until);
+    assert_eq!(
+        msg.len() as usize,
+        ATTESTATION_MESSAGE_LEN,
+        "attestation message length must always equal ATTESTATION_MESSAGE_LEN"
+    );
+    let mut out = [0u8; ATTESTATION_MESSAGE_LEN];
+    msg.copy_into_slice(&mut out);
+    out
+}
+
+fn assert_only_slice_differs(
+    base: &[u8; ATTESTATION_MESSAGE_LEN],
+    mutated: &[u8; ATTESTATION_MESSAGE_LEN],
+    start: usize,
+    end: usize,
+    expected_field_bytes: &[u8],
+    field_name: &str,
+) {
+    assert_ne!(
+        base, mutated,
+        "changing {field_name} must change the attestation message"
+    );
+    assert_eq!(
+        &mutated[..start],
+        &base[..start],
+        "bytes before {field_name} [{start}..{end}) must stay unchanged"
+    );
+    assert_eq!(
+        &mutated[end..],
+        &base[end..],
+        "bytes after {field_name} [{start}..{end}) must stay unchanged"
+    );
+    assert_ne!(
+        &mutated[start..end],
+        &base[start..end],
+        "changed bytes for {field_name} must lie in [{start}..{end})"
+    );
+    assert_eq!(
+        &mutated[start..end],
+        expected_field_bytes,
+        "bytes in [{start}..{end}) must equal big-endian {field_name}"
+    );
+}
+
+#[test]
+fn test_attestation_message_codec_properties() {
+    let env = Env::default();
+    let domain_len = ATTESTATION_DOMAIN.len();
+    assert_eq!(ATTESTATION_MESSAGE_LEN, domain_len + 8 + 8 + 4 + 8);
+
+    let lease_start = domain_len;
+    let service_start = lease_start + 8;
+    let calls_start = service_start + 8;
+    let valid_start = calls_start + 4;
+    let valid_end = valid_start + 8;
+    assert_eq!(valid_end, ATTESTATION_MESSAGE_LEN);
+
+    let mut rng = SplitMix64(0x6b65_796c_6561_7365);
+
+    for i in 0..1024 {
+        let lease_id = rng.next_u64();
+        let service_id = rng.next_u64();
+        let verified_calls = rng.next_u32();
+        let valid_until = rng.next_u64();
+
+        let base =
+            attestation_message_bytes(&env, lease_id, service_id, verified_calls, valid_until);
+        assert_eq!(&base[..domain_len], ATTESTATION_DOMAIN);
+
+        // Mutate each field individually with a guaranteed non-zero delta
+        // (alternating between single-bit flips and full random masks).
+        let mask64 = if i % 2 == 0 {
+            1u64 << (i % 64)
+        } else {
+            rng.next_u64() | 1
+        };
+        let mask32 = if i % 2 == 0 {
+            1u32 << (i % 32)
+        } else {
+            rng.next_u32() | 1
+        };
+
+        let lease_mut = lease_id ^ mask64;
+        let msg_lease =
+            attestation_message_bytes(&env, lease_mut, service_id, verified_calls, valid_until);
+        assert_only_slice_differs(
+            &base,
+            &msg_lease,
+            lease_start,
+            service_start,
+            &lease_mut.to_be_bytes(),
+            "lease_id",
+        );
+
+        let service_mut = service_id ^ mask64;
+        let msg_service =
+            attestation_message_bytes(&env, lease_id, service_mut, verified_calls, valid_until);
+        assert_only_slice_differs(
+            &base,
+            &msg_service,
+            service_start,
+            calls_start,
+            &service_mut.to_be_bytes(),
+            "service_id",
+        );
+
+        let calls_mut = verified_calls ^ mask32;
+        let msg_calls =
+            attestation_message_bytes(&env, lease_id, service_id, calls_mut, valid_until);
+        assert_only_slice_differs(
+            &base,
+            &msg_calls,
+            calls_start,
+            valid_start,
+            &calls_mut.to_be_bytes(),
+            "verified_calls",
+        );
+
+        let valid_mut = valid_until ^ mask64;
+        let msg_valid =
+            attestation_message_bytes(&env, lease_id, service_id, verified_calls, valid_mut);
+        assert_only_slice_differs(
+            &base,
+            &msg_valid,
+            valid_start,
+            valid_end,
+            &valid_mut.to_be_bytes(),
+            "valid_until",
+        );
+    }
+}
+
+#[test]
+fn test_attestation_message_canonical_vector_and_boundaries() {
+    let env = Env::default();
+
+    // Canonical test vector with distinct byte values per position to catch
+    // endianness swaps, field reordering, or offset regressions.
+    let canonical = attestation_message_bytes(
+        &env,
+        0x0102_0304_0506_0708,
+        0x1112_1314_1516_1718,
+        0x2122_2324,
+        0x3132_3334_3536_3738,
+    );
+    let expected_canonical: [u8; 57] = [
+        b'k', b'e', b'y', b'l', b'e', b'a', b's', b'e', b'/', b'u', b's', b'a', b'g', b'e', b'-',
+        b'a', b't', b't', b'e', b's', b't', b'a', b't', b'i', b'o', b'n', b'/', b'v', b'1', 0x01,
+        0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+        0x21, 0x22, 0x23, 0x24, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
+    ];
+    assert_eq!(canonical, expected_canonical);
+
+    // Boundary combinations: zeroes and maximum integer values.
+    let zeros = attestation_message_bytes(&env, 0, 0, 0, 0);
+    assert_eq!(&zeros[..29], ATTESTATION_DOMAIN);
+    assert_eq!(&zeros[29..], &[0u8; 28]);
+
+    let maxes = attestation_message_bytes(&env, u64::MAX, u64::MAX, u32::MAX, u64::MAX);
+    assert_eq!(&maxes[..29], ATTESTATION_DOMAIN);
+    assert_eq!(&maxes[29..], &[0xffu8; 28]);
+
+    let boundaries = [
+        (0u64, 0u64, 0u32, 0u64),
+        (1, 0, 0, 0),
+        (0, 1, 0, 0),
+        (0, 0, 1, 0),
+        (0, 0, 0, 1),
+        (u64::MAX, 0, 0, 0),
+        (0, u64::MAX, 0, 0),
+        (0, 0, u32::MAX, 0),
+        (0, 0, 0, u64::MAX),
+        (u64::MAX, u64::MAX, u32::MAX, u64::MAX - 1),
+        (u64::MAX, u64::MAX, u32::MAX, u64::MAX),
+    ];
+    let encoded = boundaries.map(|(l, s, c, v)| attestation_message_bytes(&env, l, s, c, v));
+    for (i, a) in encoded.iter().enumerate() {
+        for (j, b) in encoded.iter().enumerate() {
+            if i != j {
+                assert_ne!(a, b, "boundary vectors {i} and {j} collided");
+            }
+        }
+    }
 }
