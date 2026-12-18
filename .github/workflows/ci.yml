@@ -321,6 +321,17 @@ jobs:
       # keeps checking navigation and anchors.
       - uses: DavidAnson/markdownlint-cli2-action@v25
 
+  contract-reference:
+    name: Contract Reference
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Compares exported function_v0 names in contracts/registry/abi_snapshot.json
+      # against headings and the Read-only views table in docs/contract-reference.md.
+      # jq ships on the runner.
+      - name: Check contract reference covers exported ABI
+        run: ./scripts/check-contract-reference.sh
+
   actionlint:
     name: Action Lint
     runs-on: ubuntu-latest

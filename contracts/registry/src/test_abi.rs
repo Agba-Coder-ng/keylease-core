@@ -29,6 +29,11 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
         crate::KeyLeaseRegistry::spec_xdr_update_service().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_set_service_attestor().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_create_lease().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_create_lease_for().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_request_early_cancel().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_withdraw_early_cancel().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_reject_early_cancel().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_approve_early_cancel().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_transfer_lease().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_settle_lease().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_settle_lease_attested().to_vec(),
@@ -54,10 +59,13 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
         crate::KeyLeaseRegistry::spec_xdr_get_lease().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_quote_lease().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_lease_status().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_service_stats().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_remaining_calls().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_locked_balance().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_get_settlement().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_is_paused().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_get_services().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_get_leases().to_vec(),
     ];
     for xdr in fns {
         entries.push(ScSpecEntry::from_xdr(xdr, Limits::none()).unwrap());
