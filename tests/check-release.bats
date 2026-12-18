@@ -4,6 +4,7 @@ load 'test_helper'
 
 setup() {
   setup_stubs
+  unset CARGO_TARGET_DIR
   SCRIPT="$REPO_ROOT/scripts/check-release.sh"
   WORK_REPO="$BATS_TEST_TMPDIR/repo"
   mkdir -p "$WORK_REPO/docs/releases" "$WORK_REPO/contracts/registry" "$WORK_REPO/target/wasm32v1-none/release"
