@@ -15,17 +15,16 @@ cp .env.example .env
 ./examples/consumer/keylease-consumer.sh remaining --lease-id 1 --env .env
 ./examples/consumer/keylease-consumer.sh status --lease-id 1 --env .env
 ./examples/consumer/keylease-consumer.sh revoke --lease-id 1 --env .env
+./examples/consumer/keylease-consumer.sh request-cancel --lease-id 1 --env .env
+./examples/consumer/keylease-consumer.sh withdraw-cancel --lease-id 1 --env .env
 ```
 
-`quote` validates the call count and duration (defaulting to
-`KEYLEASE_REQUESTED_CALLS` and `KEYLEASE_DURATION_SECS`, or overridden with
-`--calls` and `--duration`), calls `quote_lease`, and prints `locked_deposit`
-and `expires_at` without moving funds. `create` first calls `get_service`, then
-`create_lease`, and prints `lease_id` and `lease_expiry`. `remaining` calls
-`remaining_calls` and `lease_status` and prints `remaining_calls` alongside the
-human-readable `lease_status`. `status` calls `get_lease`. `revoke` applies the
-contract's expiry plus 24-hour grace window by calling `revoke_expired_lease`; it
-does not bypass that window. The script never accepts or writes a secret seed.
+`create` first calls `get_service`, then `create_lease`, and prints `lease_id`
+and `lease_expiry`. `status` calls `get_lease`. `revoke` applies the contract's
+expiry plus 24-hour grace window by calling `revoke_expired_lease`; it does not
+bypass that window. `request-cancel` and `withdraw-cancel` call
+`request_early_cancel` and `withdraw_early_cancel` respectively for an active
+lease before `expires_at`. The script never accepts or writes a secret seed.
 
 You want metered access to an API or RPC endpoint without a permanent static key.
 This guide walks through buying, using and reclaiming a lease with Stellar.

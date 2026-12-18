@@ -9,6 +9,8 @@ Usage:
   examples/consumer/keylease-consumer.sh remaining --lease-id ID [--env FILE]
   examples/consumer/keylease-consumer.sh status --lease-id ID [--env FILE]
   examples/consumer/keylease-consumer.sh revoke --lease-id ID [--env FILE]
+  examples/consumer/keylease-consumer.sh request-cancel --lease-id ID [--env FILE]
+  examples/consumer/keylease-consumer.sh withdraw-cancel --lease-id ID [--env FILE]
 EOF
 }
 
@@ -34,7 +36,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-case "$COMMAND" in create|quote|remaining|status|revoke) ;; *) usage >&2; exit 2 ;; esac
+case "$COMMAND" in create|status|revoke|request-cancel|withdraw-cancel) ;; *) usage >&2; exit 2 ;; esac
 [ -f "$ENV_FILE" ] || { echo "error: env file not found: $ENV_FILE" >&2; exit 1; }
 set -a
 # shellcheck disable=SC1090
@@ -135,5 +137,21 @@ case "$COMMAND" in
     stellar contract invoke --id "$KEYLEASE_CONTRACT_ID" \
       --source-account "$KEYLEASE_CONSUMER_IDENTITY" --network "$KEYLEASE_NETWORK" --send=yes -- \
       revoke_expired_lease --consumer "$CONSUMER" --lease_id "$LEASE_ID"
+    ;;
+  request-cancel)
+    [ -n "${LEASE_ID:-}" ] || { echo "error: --lease-id is required" >&2; exit 2; }
+    [[ "$LEASE_ID" =~ ^[1-9][0-9]*$ ]] || { echo "error: lease id must be a positive integer" >&2; exit 1; }
+    CONSUMER="$(stellar keys address "$KEYLEASE_CONSUMER_IDENTITY")"
+    stellar contract invoke --id "$KEYLEASE_CONTRACT_ID" \
+      --source-account "$KEYLEASE_CONSUMER_IDENTITY" --network "$KEYLEASE_NETWORK" --send=yes -- \
+      request_early_cancel --consumer "$CONSUMER" --lease_id "$LEASE_ID"
+    ;;
+  withdraw-cancel)
+    [ -n "${LEASE_ID:-}" ] || { echo "error: --lease-id is required" >&2; exit 2; }
+    [[ "$LEASE_ID" =~ ^[1-9][0-9]*$ ]] || { echo "error: lease id must be a positive integer" >&2; exit 1; }
+    CONSUMER="$(stellar keys address "$KEYLEASE_CONSUMER_IDENTITY")"
+    stellar contract invoke --id "$KEYLEASE_CONTRACT_ID" \
+      --source-account "$KEYLEASE_CONSUMER_IDENTITY" --network "$KEYLEASE_NETWORK" --send=yes -- \
+      withdraw_early_cancel --consumer "$CONSUMER" --lease_id "$LEASE_ID"
     ;;
 esac
