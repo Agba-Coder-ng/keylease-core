@@ -126,6 +126,29 @@ jobs:
       - name: cargo test
         run: cargo test --all
 
+  indexer:
+    name: Indexer Example
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: examples/indexer
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: examples/indexer
+      - name: Verify Cargo.lock exists
+        run: test -f Cargo.lock
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: cargo test
+        run: cargo test --locked --all-targets
+
   wasm:
     name: Build (wasm32v1-none)
     runs-on: ubuntu-latest
