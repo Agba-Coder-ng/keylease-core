@@ -36,7 +36,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-case "$COMMAND" in create|status|revoke|request-cancel|withdraw-cancel) ;; *) usage >&2; exit 2 ;; esac
+case "$COMMAND" in create|quote|remaining|status|revoke|request-cancel|withdraw-cancel) ;; *) usage >&2; exit 2 ;; esac
 [ -f "$ENV_FILE" ] || { echo "error: env file not found: $ENV_FILE" >&2; exit 1; }
 set -a
 # shellcheck disable=SC1090

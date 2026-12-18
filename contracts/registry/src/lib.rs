@@ -1379,8 +1379,16 @@ impl KeyLeaseRegistry {
             return Err(Error::LeaseNotSettleable);
         }
 
-        let earned = service
-            .rate_per_call
+        // Settle at the rate the lease was created at, not the service's
+        // current rate: `locked_deposit` was escrowed as
+        // `original_rate * allocated_calls`, so the original rate is recovered
+        // by exact division. A later `update_service` cannot change the rate
+        // of an existing lease or its `locked_deposit`.
+        let rate_per_call = lease
+            .locked_deposit
+            .checked_div(lease.allocated_calls as i128)
+            .ok_or(Error::Overflow)?;
+        let earned = rate_per_call
             .checked_mul(verified_calls as i128)
             .ok_or(Error::Overflow)?;
         let refund = lease

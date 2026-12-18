@@ -32,10 +32,10 @@ use crate::types::{
     UsageAttestation,
 };
 use crate::{
-    usage_attestation_message, Error, KeyLeaseRegistry, KeyLeaseRegistryClient, Lease, LeaseStatus,
-    PendingAdminTransfer, SettlementState, ADMIN_TRANSFER_WINDOW_SECS, CHALLENGE_WINDOW_SECS,
-    MAX_ATTESTOR_SET_SIZE, MAX_LEASE_DEPOSIT, MAX_LEASE_DURATION_SECS, MAX_PAGE_SIZE,
-    MAX_PROTOCOL_FEE_BPS, MAX_RATE_PER_CALL, SCHEMA_VERSION, UPGRADE_DELAY_SECS,
+    Error, KeyLeaseRegistry, KeyLeaseRegistryClient, Lease, LeaseStatus,
+    PendingAdminTransfer, SettlementState, ADMIN_TRANSFER_WINDOW_SECS,
+    CHALLENGE_WINDOW_SECS, MAX_LEASE_DEPOSIT, MAX_LEASE_DURATION_SECS,
+    MAX_PAGE_SIZE, MAX_PROTOCOL_FEE_BPS, MAX_RATE_PER_CALL, SCHEMA_VERSION, UPGRADE_DELAY_SECS,
 };
 
 /// Per-call rate used across the tests.
@@ -717,6 +717,66 @@ fn test_update_service_preserves_existing_lease_rate() {
         200 * 10,
         "new lease uses new rate"
     );
+}
+
+#[test]
+fn test_update_service_rejects_unknown_service() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    assert_eq!(
+        ctx.registry
+            .try_update_service(&ctx.provider, &404, &250, &endpoint_hash(&env)),
+        Err(Ok(Error::ServiceNotFound))
+    );
+}
+
+#[test]
+fn test_update_service_rejects_rate_above_max() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+
+    assert_eq!(
+        ctx.registry.try_update_service(
+            &ctx.provider,
+            &service_id,
+            &(MAX_RATE_PER_CALL + 1),
+            &endpoint_hash(&env),
+        ),
+        Err(Ok(Error::RateTooHigh))
+    );
+    assert_eq!(ctx.registry.get_service(&service_id).rate_per_call, RATE);
+}
+
+#[test]
+fn test_update_service_does_not_change_existing_lease_payout() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+
+    // Raise the rate after the lease was funded.
+    ctx.registry
+        .update_service(&ctx.provider, &service_id, &250, &endpoint_hash(&env));
+
+    // Settlement must use the original agreed rate, not the new one.
+    env.ledger().set_timestamp(4_601);
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &4);
+    let settlement = ctx.registry.get_settlement(&lease_id);
+    assert_eq!(settlement.payout, RATE * 4);
+    assert_eq!(settlement.refund, RATE * 6);
+
+    finalize_after_challenge_window(&env, &ctx, &lease_id);
+    assert_eq!(ctx.token.balance(&ctx.provider), RATE * 4);
+    assert_eq!(
+        ctx.token.balance(&ctx.consumer),
+        FUNDING - RATE * 10 + RATE * 6
+    );
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
 }
 
 #[test]

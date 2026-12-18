@@ -25,7 +25,7 @@ setup() {
 @test "--check passes on the repository contract reference" {
   run "$SCRIPT" --check
   [ "$status" -eq 0 ]
-  [[ "$output" == *"46 functions, 24 events, 48 errors"* ]]
+  [[ "$output" == *"54 functions, 24 events, 48 errors"* ]]
 }
 
 @test "--check fails with missing list and diff when marked blocks drift" {

@@ -139,6 +139,20 @@ impl LeaseLedger {
         Ok(())
     }
 
+    pub fn advance_cursor(&mut self, ledger: u32) {
+        if ledger > self.last_indexed_ledger {
+            self.last_indexed_ledger = ledger;
+        }
+    }
+
+    pub fn resolve_start_ledger(&self, explicit_start: Option<u32>) -> u32 {
+        match explicit_start {
+            Some(start) => start,
+            None if self.last_indexed_ledger > 0 => self.last_indexed_ledger.saturating_add(1),
+            None => 0,
+        }
+    }
+
     fn ensure_lease_entry(&mut self, lease_id: u64, ledger: u32) -> &mut LeaseRecord {
         self.leases.entry(lease_id).or_insert_with(|| LeaseRecord {
             lease_id,

@@ -21,9 +21,9 @@ flowchart TB
         EV[["Contract events<br/>lease_created · lease_transferred · settlement_proposed · challenged · lease_settled · lease_revoked"]]
     end
 
-    DEV -- "create_lease · top_up_lease · claim (auth: consumer)" --> REG
-    PROV -- "register_service · settle_lease(s) · claim (auth: provider)" --> REG
-    REG -- "transfer on deposit / claim" --> TOK
+    DEV -- "create_lease · transfer_lease · revoke_expired_lease (auth: consumer)" --> REG
+    PROV -- "register_service · settle_lease · update_service (auth: provider)" --> REG
+    REG -- "transfer on deposit / payout / refund" --> TOK
     REG -. "typed events" .-> EV
     EV -. "subscribe" .-> IDX
     IDX -. "verify + meter" .-> PROV

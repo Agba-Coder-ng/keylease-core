@@ -410,6 +410,8 @@ cat <<EOF
          --network local --send=yes -- create_lease \\
            --consumer $CONSUMER --service_id $SERVICE_ID \\
            --requested_calls 100 --duration_secs 120
+   - Or run the end-to-end attested settlement example (local sandbox only):
+       ./examples/attested-settlement/settle-attested-local.sh
    - Read the lifecycle:
        stellar events --id $REGISTRY --network local -c 50
    - Tear it all down:
