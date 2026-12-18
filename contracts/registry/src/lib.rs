@@ -106,9 +106,6 @@ use soroban_sdk::{contract, contractimpl, token, Address, Bytes, BytesN, Env, St
 
 pub use crate::errors::Error;
 pub use crate::events::{
-    ContractUpgraded, EscrowTokenSet, LeaseCreated, LeaseRevoked, LeaseSettled,
-    RegistryInitialized, ServiceRateUpdated, ServiceRegistered, ServiceStatusChanged,
-    EVENT_SCHEMA_VERSION,
     AdminTransferAccepted, AdminTransferCanceled, AdminTransferProposed, ContractUpgraded,
     EmergencyPaused, EmergencyUnpaused, EscrowTokenSet, LeaseCancellationRejected,
     LeaseCancellationRequested, LeaseCancellationWithdrawn, LeaseCancelled,
@@ -802,19 +799,6 @@ impl KeyLeaseRegistry {
         Ok(())
     }
 
-    /// Update a service's `rate_per_call` and `endpoint_hash` in place. Only the
-    /// owning provider may call this.
-    ///
-    /// The service keeps its `service_id`, so consumers that already reference
-    /// it stay valid. `rate_per_call` must be strictly positive; a zero or
-    /// negative rate reverts with `Error::InvalidRate`. The `is_active` flag is
-    /// not changed.
-    ///
-    /// Existing leases keep their original rate: `locked_deposit` stays
-    /// escrowed at the rate it was created with and `settle_lease` settles it
-    /// at that same rate. Only leases created after this call use the new rate.
-    ///
-    /// Emits `service_rate_updated`.
     /// Update the rate_per_call and/or endpoint_hash for a service.
     /// Only the owning provider may call this.
     ///
@@ -842,7 +826,6 @@ impl KeyLeaseRegistry {
         if rate_per_call <= 0 {
             return Err(Error::InvalidRate);
         }
-
         if rate_per_call > MAX_RATE_PER_CALL {
             return Err(Error::RateTooHigh);
         }
@@ -1328,9 +1311,7 @@ impl KeyLeaseRegistry {
             .locked_deposit
             .checked_div(lease.allocated_calls as i128)
             .ok_or(Error::Overflow)?;
-        let payout = rate_per_call
-        let earned = service
-            .rate_per_call
+        let earned = rate_per_call
             .checked_mul(verified_calls as i128)
             .ok_or(Error::Overflow)?;
         let refund = lease

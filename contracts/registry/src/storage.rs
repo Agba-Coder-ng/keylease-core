@@ -18,7 +18,6 @@
 //! | `propose_admin`, `cancel_admin_transfer`, `accept_admin` | extend | — | — |
 //! | `set_token` | extend, unless the token is unchanged | — | — |
 //! | `set_service_active`, `update_service` | — | extend (save) | — |
-//! | `set_service_active` | — | extend (save) | — |
 //! | `set_service_attestor` | — | attestor entry extends when set, is removed when cleared | — |
 //! | `set_service_attestor` | — | attestor entry extends when set, is removed when cleared | — |
 //! | `create_lease` | extend | extend | extend (save) |
@@ -405,11 +404,9 @@ pub fn lease_count(env: &Env) -> u64 {
 /// Persist a service, keep its entry alive for the standard horizon, and maintain
 /// the per-provider index in the same step.
 ///
-/// Every write path (`register_service`, `set_service_active`,
-/// `update_service`) goes through here, so a service that is being maintained
-/// never needs an explicit bump.
-/// Every write path (`register_service`, `set_service_active`) goes through here,
-/// so a service that is being maintained never needs an explicit bump. This is
+/// Every write path (`register_service`, `set_service_active`, `update_service`)
+/// goes through here, so a service that is being maintained never needs an
+/// explicit bump. This is
 /// also the only write path for a `Service`, so the index cannot be forgotten by a
 /// future entry point: when a service transfer rewrites the record, the id lands
 /// in the new owner's index on its own. See [`index_service`].

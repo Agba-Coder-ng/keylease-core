@@ -122,26 +122,8 @@ proof of purchase.
 **Choose your numbers deliberately.** If your lease expires while you still have
 unused calls, those calls are not usable — `remaining_calls` drops to `0` at
 `expires_at`. The maximum duration is 30 days (`MAX_LEASE_DURATION_SECS`).
-Under-buy with a generous duration, then top up, rather than over-buying with a
-short one.
+Under-buy with a generous duration rather than over-buying with a short one.
 
-### Top up instead of buying a second lease
-
-An active lease can be extended with more calls, more time, or both. Additional
-calls use the lease's original rate, so this is never repriced:
-
-```bash
-stellar contract invoke \
-  --id $REGISTRY --source-account consumer --network testnet \
-  --send=yes -- top_up_lease \
-     --consumer $CONSUMER \
-     --lease_id 1 \
-     --additional_calls 100 \
-     --additional_duration_secs 1800
-```
-
-This escrows `100 × rate` more and extends expiry by 30 minutes, keeping the
-same lease id. A settled or expired lease cannot be topped up.
 `rate_per_call × requested_calls` also has a ceiling: `MAX_LEASE_DEPOSIT`
 (1,000,000,000,000 base units, so 100,000 of a seven-decimal token). A lease
 above it reverts with `DepositTooLarge` before the token is called, so an
@@ -251,19 +233,10 @@ can dispute it inside that window with a 32-byte evidence hash:
 
 ```bash
 stellar contract invoke \
-  --id $REGISTRY --source-account consumer --network testnet \
-  --send=yes -- claim --beneficiary $CONSUMER
-```
-
-Credits accumulate across leases, so a single `claim` can withdraw several
-refunds. Check the balance with `claimable_balance --beneficiary $CONSUMER`.
-
-```bash
-stellar contract invoke \
   --id $REGISTRY --source-account $CONSUMER --network testnet \
   --send=yes -- challenge_settlement \
      --consumer $CONSUMER --lease_id 1 \
-  --evidence_hash sha256-of-your-evidence
+     --evidence_hash sha256-of-your-evidence
 ```
 
 The challenge freezes the payout until the registry admin resolves it. If the
@@ -287,10 +260,9 @@ stellar contract invoke \
   --send=yes -- revoke_expired_lease --consumer $CONSUMER --lease_id 1
 ```
 
-This credits the full `locked_deposit`, emits `lease_revoked { lease_id,
-consumer, refund }`, and leaves the money withdrawable with `claim`. It works for
-a lease that was never used and for one that was partially used but never
-settled.
+This refunds the full `locked_deposit`, emits `lease_revoked { lease_id,
+consumer, refund }`, and works for a lease that was never used and for one that
+was partially used but never settled.
 
 ### Why you must wait 24 hours
 
