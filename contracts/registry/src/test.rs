@@ -27,9 +27,9 @@ use crate::storage::{
 use crate::test_wasm::UPGRADE_TEST_WASM;
 use crate::types::{Service, ServiceStats, UsageAttestation};
 use crate::{
-    usage_attestation_message, Error, KeyLeaseRegistry, KeyLeaseRegistryClient, Lease, LeaseStatus,
-    PendingAdminTransfer, SettlementState, ADMIN_TRANSFER_WINDOW_SECS, ATTESTATION_DOMAIN,
-    ATTESTATION_MESSAGE_LEN, CHALLENGE_WINDOW_SECS, MAX_LEASE_DEPOSIT, MAX_LEASE_DURATION_SECS,
+    Error, KeyLeaseRegistry, KeyLeaseRegistryClient, Lease, LeaseStatus,
+    PendingAdminTransfer, SettlementState, ADMIN_TRANSFER_WINDOW_SECS,
+    CHALLENGE_WINDOW_SECS, MAX_LEASE_DEPOSIT, MAX_LEASE_DURATION_SECS,
     MAX_PAGE_SIZE, MAX_PROTOCOL_FEE_BPS, MAX_RATE_PER_CALL, SCHEMA_VERSION, UPGRADE_DELAY_SECS,
 };
 

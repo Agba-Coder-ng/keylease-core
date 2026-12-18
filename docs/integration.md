@@ -577,9 +577,9 @@ event.
 Services that want third-party metering can register an Ed25519 public key with
 `set_service_attestor` and require every settlement to go through
 `settle_lease_attested`. An end-to-end local script in
-[`examples/attested-settlement/settle-attested-local.sh`](../examples/attested-settlement/settle-attested-local.sh)
+`examples/attested-settlement/settle-attested-local.sh`
 drives this lifecycle against the disposable local sandbox created by
-[`scripts/sandbox-local.sh`](../scripts/sandbox-local.sh). It hardcodes
+`scripts/sandbox-local.sh`. It hardcodes
 `--network local` on every `stellar` call and refuses any `.env.sandbox` whose
 `KEYLEASE_NETWORK` is not `local`.
 
