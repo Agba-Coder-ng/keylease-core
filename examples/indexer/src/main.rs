@@ -883,7 +883,7 @@ pub fn parse_scval_address(val: &ScVal) -> Option<String> {
                 )
             }
             ScAddress::Contract(contract_hash) => Some(
-                stellar_strkey::Contract(contract_hash.0)
+                stellar_strkey::Contract(contract_hash.0.into())
                     .to_string()
                     .as_str()
                     .to_string(),
