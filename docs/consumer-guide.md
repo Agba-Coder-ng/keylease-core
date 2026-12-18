@@ -10,7 +10,9 @@ cp .env.example .env
 # Set KEYLEASE_CONTRACT_ID, KEYLEASE_SERVICE_ID, KEYLEASE_NETWORK,
 # KEYLEASE_CONSUMER_IDENTITY, KEYLEASE_REQUESTED_CALLS and KEYLEASE_DURATION_SECS.
 
+./examples/consumer/keylease-consumer.sh quote --env .env
 ./examples/consumer/keylease-consumer.sh create --env .env
+./examples/consumer/keylease-consumer.sh remaining --lease-id 1 --env .env
 ./examples/consumer/keylease-consumer.sh status --lease-id 1 --env .env
 ./examples/consumer/keylease-consumer.sh revoke --lease-id 1 --env .env
 ./examples/consumer/keylease-consumer.sh request-cancel --lease-id 1 --env .env
