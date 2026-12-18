@@ -173,11 +173,23 @@ contract ABI: exported functions, event specs, and error discriminants. The
 `abi_snapshot` test in `contracts/registry/src/test_abi.rs` compares the
 current contract surface against this file and fails on any drift.
 
+Alongside it, `error_docs_match_abi_snapshot` (also in
+`contracts/registry/src/test_abi.rs`, run by `cargo test --all` in CI) parses
+the `## Error codes` table in `docs/contract-reference.md` and verifies that
+every code number and variant name matches the `Error` enum in
+`contracts/registry/abi_snapshot.json` — failing on missing, extra, or
+renumbered rows with the differing code and Markdown row.
+
 To update the snapshot after a legitimate additive change:
 
 ```bash
 UPDATE_ABI_SNAPSHOT=1 cargo test -p keylease-registry abi_snapshot -- --nocapture
 ```
+
+If you appended a variant to `contracts/registry/src/errors.rs`, update
+`ERROR_ABI` in `contracts/registry/src/test.rs`, regenerate
+`contracts/registry/abi_snapshot.json` with the command above, and add the
+matching row to `docs/contract-reference.md` before running `cargo test --all`.
 
 Review the diff carefully — renames, removals, reordering, or discriminant
 changes are breaking ABI changes and should not be accepted without an explicit

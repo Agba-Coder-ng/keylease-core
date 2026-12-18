@@ -1547,10 +1547,13 @@ do it.
 Codes are part of the ABI. New variants are **appended**; existing numbers are
 never reused.
 
-This table is pinned by `ERROR_ABI` in `contracts/registry/src/test.rs`:
+This table is pinned by `ERROR_ABI` in `contracts/registry/src/test.rs` and
+checked against `contracts/registry/abi_snapshot.json` by
+`error_docs_match_abi_snapshot` in `contracts/registry/src/test_abi.rs`:
 inserting a variant in the middle, renumbering one, or appending one without
-recording it there fails `cargo test`. Add a new code by appending it to
-`Error`, to `ERROR_ABI` and to this table together.
+recording it in all three places fails `cargo test`. Add a new code by
+appending it to `Error`, to `ERROR_ABI`, to `abi_snapshot.json` and to this
+table together.
 
 | Code | Variant | Meaning |
 | --- | --- | --- |
