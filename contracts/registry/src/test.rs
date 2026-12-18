@@ -7867,16 +7867,26 @@ impl QuoteDiffCoverage {
     }
 }
 
-fn verify_quote_create_equivalence(
-    env: &Env,
-    ctx: &Ctx,
+struct QuoteCase {
     service_id: u64,
     requested_calls: u32,
     duration_secs: u64,
     ledger_time: u64,
+}
+
+fn verify_quote_create_equivalence(
+    env: &Env,
+    ctx: &Ctx,
+    case: &QuoteCase,
     coverage: &mut QuoteDiffCoverage,
     case_idx: usize,
 ) {
+    let QuoteCase {
+        service_id,
+        requested_calls,
+        duration_secs,
+        ledger_time,
+    } = *case;
     env.ledger().set_timestamp(ledger_time);
 
     let leases_before = ctx.registry.lease_count();
@@ -8084,13 +8094,26 @@ fn test_differential_quote_lease_matches_create_lease_over_randomized_inputs() {
         (service_ids[7], 2, 3_600, 1_000),
         (service_ids[0], 1, 1, u64::MAX),
     ];
-    for (idx, &(sid, calls, duration, now)) in explicit_cases.iter().enumerate() {
-        verify_quote_create_equivalence(&env, &ctx, sid, calls, duration, now, &mut coverage, idx);
+    for (idx, &(service_id, requested_calls, duration_secs, ledger_time)) in
+        explicit_cases.iter().enumerate()
+    {
+        verify_quote_create_equivalence(
+            &env,
+            &ctx,
+            &QuoteCase {
+                service_id,
+                requested_calls,
+                duration_secs,
+                ledger_time,
+            },
+            &mut coverage,
+            idx,
+        );
     }
 
     for i in 0..220usize {
-        let sid = service_ids[rng.gen_range(service_ids.len() as u64) as usize];
-        let calls = match rng.gen_range(6) {
+        let service_id = service_ids[rng.gen_range(service_ids.len() as u64) as usize];
+        let requested_calls = match rng.gen_range(6) {
             0 => 0,
             1 => 1,
             2 => 2,
@@ -8098,7 +8121,7 @@ fn test_differential_quote_lease_matches_create_lease_over_randomized_inputs() {
             4 => 1 + (rng.gen_range(10_000) as u32),
             _ => 1 + (rng.next_u64() as u32),
         };
-        let duration = match rng.gen_range(6) {
+        let duration_secs = match rng.gen_range(6) {
             0 => 0,
             1 => 1,
             2 => MAX_LEASE_DURATION_SECS,
@@ -8106,7 +8129,7 @@ fn test_differential_quote_lease_matches_create_lease_over_randomized_inputs() {
             4 => 1 + rng.gen_range(MAX_LEASE_DURATION_SECS),
             _ => 1 + rng.gen_range(MAX_LEASE_DURATION_SECS * 2),
         };
-        let now = match rng.gen_range(5) {
+        let ledger_time = match rng.gen_range(5) {
             0 => 0,
             1 => u64::MAX - MAX_LEASE_DURATION_SECS,
             2 => u64::MAX - (rng.gen_range(MAX_LEASE_DURATION_SECS) + 1),
@@ -8116,10 +8139,12 @@ fn test_differential_quote_lease_matches_create_lease_over_randomized_inputs() {
         verify_quote_create_equivalence(
             &env,
             &ctx,
-            sid,
-            calls,
-            duration,
-            now,
+            &QuoteCase {
+                service_id,
+                requested_calls,
+                duration_secs,
+                ledger_time,
+            },
             &mut coverage,
             explicit_cases.len() + i,
         );
