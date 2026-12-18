@@ -563,6 +563,78 @@ nothing. `upheld = false` releases the proposal unchanged. Index `upheld` from
 the `lease_challenge_resolved` event and reconcile the following `lease_settled`
 event.
 
+## Attested settlement (local sandbox example)
+
+Services that want third-party metering can register an Ed25519 public key with
+`set_service_attestor` and require every settlement to go through
+`settle_lease_attested`. An end-to-end local script in
+[`examples/attested-settlement/settle-attested-local.sh`](../examples/attested-settlement/settle-attested-local.sh)
+drives this lifecycle against the disposable local sandbox created by
+[`scripts/sandbox-local.sh`](../scripts/sandbox-local.sh). It hardcodes
+`--network local` on every `stellar` call and refuses any `.env.sandbox` whose
+`KEYLEASE_NETWORK` is not `local`.
+
+```bash
+# 1. Start the local sandbox and write .env.sandbox
+./scripts/sandbox-local.sh
+
+# 2. Preview every command without sending transactions
+./examples/attested-settlement/settle-attested-local.sh --dry-run
+
+# 3. Run the attested settlement flow against the local sandbox
+./examples/attested-settlement/settle-attested-local.sh
+```
+
+If your local container exposes a ledger-time step helper, pass
+`--advance-ledger-cmd "<cmd>"` (or `--wait` if advancing ledger time
+separately) so the script also runs `finalize_settlement` once
+`challengeable_until` is reached.
+
+### Step-by-step walkthrough
+
+1. **Load `.env.sandbox` and check local health.** Verifies
+   `KEYLEASE_NETWORK=local` and reads the starting ledger sequence and current
+   ledger timestamp (`stellar ledger latest --network local --output json`).
+2. **Generate or load the test attestor key.** Reads a 32-byte Ed25519 seed from
+   `.stellar/sandbox-attestor.key` (mode `0600`) or generates a fresh test key
+   if absent, deriving the 32-byte public key without printing the seed.
+3. **Register the attestor (`set_service_attestor`).** Calls
+   `set_service_attestor` as `kl-sandbox-provider` with the 64-hex public key
+   for `KEYLEASE_SERVICE_ID`. Plain `settle_lease` now rejects with
+   `AttestationRequired` (`19`).
+4. **Create a lease (`create_lease`).** Purchases a lease as
+   `kl-sandbox-consumer` for `CALLS` calls (`100` by default). Reporting all
+   allocated calls at settlement makes the lease immediately settleable
+   without waiting for `duration_secs` to expire.
+5. **Build and sign `usage_attestation_message`.** Encodes the canonical
+   57-byte big-endian message:
+   `b"keylease/usage-attestation/v1" || lease_id (u64) || service_id (u64) || verified_calls (u32) || valid_until (u64)`
+   and signs the raw bytes with Ed25519 (no pre-hashing).
+6. **Submit `settle_lease_attested`.** Passes the `UsageAttestation` JSON
+   payload (`lease_id`, `service_id`, `verified_calls`, `valid_until`,
+   `signature`) as `kl-sandbox-provider`. This marks the lease settled and opens
+   the 24-hour (`86_400` s) consumer challenge window.
+7. **Inspect and finalize (`finalize_settlement`).** Calls `get_settlement` to
+   read `challengeable_until`. Once ledger time reaches `challengeable_until`
+   (directly, after `--advance-ledger-cmd`, or via `--wait`), calls
+   `finalize_settlement` to release escrow and then queries `stellar events`.
+
+### Expected events
+
+A completed local run emits four contract events in order (each with
+`schema_version: 1` in its payload map):
+
+| Order | Event | Topics | Key payload fields |
+| --- | --- | --- | --- |
+| 1 | `service_attestor_set` | `service_id` | `provider`, `attestor` (32-byte public key) |
+| 2 | `lease_created` | `lease_id` | `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit`, `rate_per_call` |
+| 3 | `lease_settlement_proposed` | `lease_id` | `provider`, `verified_calls`, `payout`, `refund`, `challengeable_until` |
+| 4 | `lease_settled` | `lease_id` | `provider`, `verified_calls`, `payout`, `protocol_fee`, `refund` |
+
+If `finalize_settlement` has not yet run because the 24-hour challenge window is
+still open, events 1–3 are present immediately and event 4 appears as soon as
+`finalize_settlement` succeeds after `challengeable_until`.
+
 ## Hardening checklist
 
 - [ ] Verify leases server-side; never trust a `lease_id` supplied by the client
