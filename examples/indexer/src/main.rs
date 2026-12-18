@@ -5,6 +5,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use stellar_xdr::curr::{Limits, ReadXdr, ScAddress, ScMap, ScMapEntry, ScVal};
 
+pub const CHECKPOINT_VERSION: u32 = 1;
+
+fn default_checkpoint_version() -> u32 {
+    CHECKPOINT_VERSION
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LeaseRecord {
     pub lease_id: u64,
@@ -22,10 +28,22 @@ pub struct LeaseRecord {
     pub settled_ledger: Option<u32>,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LeaseLedger {
+    #[serde(default = "default_checkpoint_version")]
+    pub checkpoint_version: u32,
     pub leases: BTreeMap<u64, LeaseRecord>,
     pub last_indexed_ledger: u32,
+}
+
+impl Default for LeaseLedger {
+    fn default() -> Self {
+        Self {
+            checkpoint_version: CHECKPOINT_VERSION,
+            leases: BTreeMap::new(),
+            last_indexed_ledger: 0,
+        }
+    }
 }
 
 impl LeaseLedger {
@@ -35,32 +53,89 @@ impl LeaseLedger {
 
     pub fn load_or_create<P: AsRef<Path>>(path: P) -> std::io::Result<Self> {
         let path = path.as_ref();
-        if path.exists() {
-            let data = fs::read_to_string(path)?;
-            serde_json::from_str(&data)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-        } else {
-            Ok(Self::new())
+        if !path.exists() {
+            return Ok(Self::new());
         }
+        let data = fs::read_to_string(path)?;
+        if data.trim().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "checkpoint file '{}' is empty; delete it or pass --reset to start fresh",
+                    path.display()
+                ),
+            ));
+        }
+        let ledger: Self = serde_json::from_str(&data).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "corrupt checkpoint file '{}': {e}; back up or delete it (or pass --reset) to re-index",
+                    path.display()
+                ),
+            )
+        })?;
+        if ledger.checkpoint_version > CHECKPOINT_VERSION {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "unsupported checkpoint version {} in '{}' (max supported: {})",
+                    ledger.checkpoint_version,
+                    path.display(),
+                    CHECKPOINT_VERSION
+                ),
+            ));
+        }
+        Ok(ledger)
     }
 
     pub fn save<P: AsRef<Path>>(&self, path: P) -> std::io::Result<()> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let mut file = File::create(path)?;
+
+        let tmp_name = format!(
+            "{}.tmp.{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("lease_ledger"),
+            std::process::id()
+        );
+        let tmp_path = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+            _ => PathBuf::from(tmp_name),
+        };
+
+        let mut file = File::create(&tmp_path)?;
         file.write_all(json.as_bytes())?;
+        file.write_all(b"\n")?;
         file.flush()?;
+        file.sync_all()?;
+        fs::rename(&tmp_path, path)?;
         Ok(())
     }
 
-    pub fn apply_event(&mut self, event: &ParsedEvent, ledger: u32) {
+    pub fn advance_cursor(&mut self, ledger: u32) {
         if ledger > self.last_indexed_ledger {
             self.last_indexed_ledger = ledger;
         }
+    }
+
+    pub fn resolve_start_ledger(&self, explicit_start: Option<u32>) -> u32 {
+        match explicit_start {
+            Some(start) => start,
+            None if self.last_indexed_ledger > 0 => self.last_indexed_ledger.saturating_add(1),
+            None => 0,
+        }
+    }
+
+    pub fn apply_event(&mut self, event: &ParsedEvent, ledger: u32) {
+        self.advance_cursor(ledger);
 
         match event {
             ParsedEvent::LeaseCreated {
@@ -310,9 +385,10 @@ USAGE:
 OPTIONS:
     --rpc-url <URL>           Soroban RPC URL [default: https://soroban-testnet.stellar.org]
     --contract-id <ID>        KeyLeaseRegistry contract ID on Stellar
-    --start-ledger <N>        Starting ledger sequence number [default: 0]
+    --start-ledger <N>        Starting ledger sequence number (overrides saved cursor)
     --ledger-file <PATH>      File path to persist the lease ledger [default: lease_ledger.json]
     --fixture <FILE>          Read events from a local JSON fixture file (offline mode)
+    --reset                   Ignore any existing checkpoint file and start from scratch
     --once                    Poll once and exit instead of continuous loop
     --poll-interval <SECS>    Interval in seconds between RPC polls [default: 5]
     -h, --help                Print this help information
@@ -328,8 +404,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "CCEZYHUJUICXVPLH6UC2OFZL2RG23QQ7EMZOWE32WVQPT25DCTIAFH62".to_string());
     let mut ledger_file =
         std::env::var("KEYLEASE_LEDGER_PATH").unwrap_or_else(|_| "lease_ledger.json".to_string());
-    let mut start_ledger: u32 = 0;
+    let mut explicit_start_ledger: Option<u32> = None;
     let mut fixture_file: Option<PathBuf> = None;
+    let mut reset_state = false;
     let mut once = false;
     let mut poll_interval_secs: u64 = 5;
 
@@ -345,7 +422,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 i += 2;
             }
             "--start-ledger" if i + 1 < args.len() => {
-                start_ledger = args[i + 1].parse().unwrap_or(0);
+                let val: u32 = args[i + 1].parse().unwrap_or_else(|e| {
+                    eprintln!("Invalid --start-ledger '{}': {e}", args[i + 1]);
+                    std::process::exit(1);
+                });
+                explicit_start_ledger = Some(val);
                 i += 2;
             }
             "--ledger-file" if i + 1 < args.len() => {
@@ -356,12 +437,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 fixture_file = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--reset" => {
+                reset_state = true;
+                i += 1;
+            }
             "--once" => {
                 once = true;
                 i += 1;
             }
             "--poll-interval" if i + 1 < args.len() => {
-                poll_interval_secs = args[i + 1].parse().unwrap_or(5);
+                poll_interval_secs = args[i + 1].parse().unwrap_or_else(|e| {
+                    eprintln!("Invalid --poll-interval '{}': {e}", args[i + 1]);
+                    std::process::exit(1);
+                });
                 i += 2;
             }
             "-h" | "--help" => {
@@ -376,10 +464,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let mut ledger = LeaseLedger::load_or_create(&ledger_file)?;
-    if start_ledger == 0 && ledger.last_indexed_ledger > 0 {
-        start_ledger = ledger.last_indexed_ledger + 1;
-    }
+    let mut ledger = if reset_state {
+        println!("Resetting indexer state for {ledger_file}");
+        LeaseLedger::new()
+    } else {
+        match LeaseLedger::load_or_create(&ledger_file) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                eprintln!("Failed to load checkpoint: {e}");
+                std::process::exit(1);
+            }
+        }
+    };
+
+    let start_ledger = ledger.resolve_start_ledger(explicit_start_ledger);
 
     if let Some(fixture) = fixture_file {
         println!("Reading events from fixture: {}", fixture.display());
@@ -389,12 +487,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let seq = event.ledger.unwrap_or(0);
             if let Some(parsed) = parse_event(&event) {
                 ledger.apply_event(&parsed, seq);
+            } else {
+                ledger.advance_cursor(seq);
             }
         }
         ledger.save(&ledger_file)?;
         println!(
-            "Indexed {} active leases into {}",
+            "Indexed {} leases (last ledger: {}) into {}",
             ledger.leases.len(),
+            ledger.last_indexed_ledger,
             ledger_file
         );
         return Ok(());
@@ -403,7 +504,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Starting KeyLease event indexer (read-only mode, no secret keys required)");
     println!("RPC URL:      {rpc_url}");
     println!("Contract ID:  {contract_id}");
-    println!("Start ledger: {start_ledger}");
+    if explicit_start_ledger.is_none() && ledger.last_indexed_ledger > 0 {
+        println!(
+            "Resume cursor: ledger {} (last indexed: {})",
+            start_ledger, ledger.last_indexed_ledger
+        );
+    } else {
+        println!("Start ledger: {start_ledger}");
+    }
     println!("Ledger store: {ledger_file}");
 
     let mut current_ledger = start_ledger;
@@ -434,6 +542,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let seq = raw_ev.ledger.unwrap_or(current_ledger);
                             if let Some(parsed) = parse_event(&raw_ev) {
                                 ledger.apply_event(&parsed, seq);
+                            } else {
+                                ledger.advance_cursor(seq);
                             }
                             if seq >= current_ledger {
                                 current_ledger = seq + 1;
@@ -443,6 +553,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if let Some(latest) = resp_val["result"]["latestLedger"].as_u64() {
                     let latest = latest as u32;
+                    ledger.advance_cursor(latest);
                     if current_ledger <= latest {
                         current_ledger = latest + 1;
                     }
@@ -645,6 +756,80 @@ mod tests {
         ledger.save(&ledger_path).expect("Failed to save ledger");
         let loaded = LeaseLedger::load_or_create(&ledger_path).expect("Failed to load ledger");
         assert_eq!(loaded, ledger);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_checkpoint_missing_and_corrupt_handling() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "keylease_ckpt_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let missing_path = tmp_dir.join("does_not_exist.json");
+        let fresh = LeaseLedger::load_or_create(&missing_path).expect("Missing file creates empty");
+        assert!(fresh.leases.is_empty());
+        assert_eq!(fresh.last_indexed_ledger, 0);
+        assert_eq!(fresh.checkpoint_version, CHECKPOINT_VERSION);
+
+        let corrupt_path = tmp_dir.join("corrupt.json");
+        fs::write(&corrupt_path, "{ not valid json").unwrap();
+        let err = LeaseLedger::load_or_create(&corrupt_path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("corrupt checkpoint file"));
+
+        let empty_path = tmp_dir.join("empty.json");
+        fs::write(&empty_path, "   \n").unwrap();
+        let err = LeaseLedger::load_or_create(&empty_path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("empty"));
+
+        let future_path = tmp_dir.join("future.json");
+        fs::write(
+            &future_path,
+            r#"{"checkpoint_version": 99, "leases": {}, "last_indexed_ledger": 10}"#,
+        )
+        .unwrap();
+        let err = LeaseLedger::load_or_create(&future_path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("unsupported checkpoint version"));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_checkpoint_resume_cursor_and_legacy_compat() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "keylease_resume_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let legacy_path = tmp_dir.join("legacy.json");
+        fs::write(
+            &legacy_path,
+            r#"{"leases": {}, "last_indexed_ledger": 450}"#,
+        )
+        .unwrap();
+        let mut loaded = LeaseLedger::load_or_create(&legacy_path).expect("Legacy JSON loads");
+        assert_eq!(loaded.checkpoint_version, CHECKPOINT_VERSION);
+        assert_eq!(loaded.last_indexed_ledger, 450);
+        assert_eq!(loaded.resolve_start_ledger(None), 451);
+        assert_eq!(loaded.resolve_start_ledger(Some(100)), 100);
+
+        loaded.advance_cursor(400);
+        assert_eq!(loaded.last_indexed_ledger, 450);
+        loaded.advance_cursor(500);
+        assert_eq!(loaded.last_indexed_ledger, 500);
+        assert_eq!(loaded.resolve_start_ledger(None), 501);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
