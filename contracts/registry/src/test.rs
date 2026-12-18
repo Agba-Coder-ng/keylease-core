@@ -1,3 +1,5 @@
+extern crate std;
+
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype,
     testutils::{
@@ -40,6 +42,254 @@ const GRACE: u64 = 24 * 60 * 60;
 /// Ledgers to jump so an entry extended to the bump target falls below the bump
 /// threshold while keeping enough life left to stay readable.
 const LEDGERS_PAST_BUMP_THRESHOLD: u32 = LEDGER_BUMP_EXTEND - 5_000;
+
+// ---------------------------------------------------------------------------
+// Shared hostile SEP-41 test token helper (test-only; excluded from release Wasm)
+// ---------------------------------------------------------------------------
+//
+// `HostileToken` is a parameterized SEP-41-shaped test token supporting two
+// adversarial modes in one reusable contract:
+//
+// 1. **Fee-on-transfer** (`set_fee_bps(fee_bps)`): deducts `amount * fee_bps / 10_000`
+//    from the recipient credit while debiting the full `amount` from the sender,
+//    verifying that the registry rejects short transfers atomically with
+//    `Error::InvalidTokenBehavior`.
+// 2. **Re-entrancy** (`arm_reentry(registry, target)`): on the next `transfer`,
+//    disarms itself and invokes the configured `ReentryTarget` on `registry`
+//    before completing the balance move, recording whether the re-entrant call
+//    was rejected (`blocked()`).
+//
+// Because `test.rs` is compiled only under `#[cfg(test)]`, none of this helper
+// ships in the release Wasm artifact.
+
+/// Configurable re-entrant callback invoked by [`HostileToken::transfer`].
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReentryTarget {
+    /// Re-enter `settle_lease(provider, lease_id, 0)`.
+    SettleLease(Address, u64),
+    /// Re-enter `finalize_settlement(lease_id)`.
+    FinalizeSettlement(u64),
+    /// Re-enter `revoke_expired_lease(consumer, lease_id)`.
+    RevokeExpiredLease(Address, u64),
+    /// Re-enter `approve_early_cancel(provider, lease_id, verified_calls)`.
+    ApproveEarlyCancellation(Address, u64, u32),
+}
+
+#[contracttype]
+#[derive(Clone)]
+enum HostileTokenKey {
+    Registry,
+    Target,
+    Armed,
+    Blocked,
+    FeeBps,
+    Balance(Address),
+}
+
+/// Error codes returned by [`HostileToken`].
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum HostileTokenError {
+    /// The source account does not hold enough tokens.
+    InsufficientBalance = 1,
+    /// An amount was zero or negative where a positive amount is required.
+    InvalidAmount = 2,
+    /// A balance would not fit in `i128` after the operation.
+    Overflow = 3,
+}
+
+/// Parameterized hostile SEP-41 test token supporting fee-on-transfer and
+/// configurable single-shot re-entrancy hooks.
+#[contract]
+pub struct HostileToken;
+
+#[contractimpl]
+impl HostileToken {
+    /// Configure a fee-on-transfer rate in basis points (`0..=10_000`).
+    pub fn set_fee_bps(env: Env, fee_bps: u32) {
+        env.storage()
+            .instance()
+            .set(&HostileTokenKey::FeeBps, &fee_bps);
+    }
+
+    /// Arm a single-shot re-entrant call to `target` on `registry` during the
+    /// next `transfer`.
+    pub fn arm_reentry(env: Env, registry: Address, target: ReentryTarget) {
+        env.storage()
+            .instance()
+            .set(&HostileTokenKey::Registry, &registry);
+        env.storage()
+            .instance()
+            .set(&HostileTokenKey::Target, &target);
+        env.storage().instance().set(&HostileTokenKey::Armed, &true);
+        env.storage()
+            .instance()
+            .set(&HostileTokenKey::Blocked, &false);
+    }
+
+    pub fn mint(env: Env, to: Address, amount: i128) {
+        let balance = read_hostile_balance(&env, &to);
+        let balance = balance.checked_add(amount).unwrap();
+        env.storage()
+            .persistent()
+            .set(&HostileTokenKey::Balance(to), &balance);
+    }
+
+    pub fn balance(env: Env, id: Address) -> i128 {
+        read_hostile_balance(&env, &id)
+    }
+
+    pub fn transfer(
+        env: Env,
+        from: Address,
+        to: Address,
+        amount: i128,
+    ) -> Result<(), HostileTokenError> {
+        from.require_auth();
+        if amount <= 0 {
+            return Err(HostileTokenError::InvalidAmount);
+        }
+
+        let armed: bool = env
+            .storage()
+            .instance()
+            .get(&HostileTokenKey::Armed)
+            .unwrap_or(false);
+        if armed {
+            // Disarm so the attack is attempted exactly once per transfer.
+            env.storage()
+                .instance()
+                .set(&HostileTokenKey::Armed, &false);
+
+            let registry: Address = env
+                .storage()
+                .instance()
+                .get(&HostileTokenKey::Registry)
+                .unwrap();
+            let target: ReentryTarget = env
+                .storage()
+                .instance()
+                .get(&HostileTokenKey::Target)
+                .unwrap();
+
+            let client = KeyLeaseRegistryClient::new(&env, &registry);
+            let blocked = match target {
+                ReentryTarget::SettleLease(provider, lease_id) => {
+                    client.try_settle_lease(&provider, &lease_id, &0).is_err()
+                }
+                ReentryTarget::FinalizeSettlement(lease_id) => {
+                    client.try_finalize_settlement(&lease_id).is_err()
+                }
+                ReentryTarget::RevokeExpiredLease(consumer, lease_id) => client
+                    .try_revoke_expired_lease(&consumer, &lease_id)
+                    .is_err(),
+                ReentryTarget::ApproveEarlyCancellation(provider, lease_id, verified_calls) => {
+                    client
+                        .try_approve_early_cancel(&provider, &lease_id, &verified_calls)
+                        .is_err()
+                }
+            };
+            env.storage()
+                .instance()
+                .set(&HostileTokenKey::Blocked, &blocked);
+        }
+
+        move_hostile_balance(&env, &from, &to, amount)
+    }
+
+    /// Returns `true` if the last armed re-entrant call was rejected.
+    pub fn blocked(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&HostileTokenKey::Blocked)
+            .unwrap_or(false)
+    }
+}
+
+fn read_hostile_balance(env: &Env, id: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&HostileTokenKey::Balance(id.clone()))
+        .unwrap_or(0)
+}
+
+fn move_hostile_balance(
+    env: &Env,
+    from: &Address,
+    to: &Address,
+    amount: i128,
+) -> Result<(), HostileTokenError> {
+    let from_balance = read_hostile_balance(env, from);
+    if from_balance < amount {
+        return Err(HostileTokenError::InsufficientBalance);
+    }
+    let fee_bps: u32 = env
+        .storage()
+        .instance()
+        .get(&HostileTokenKey::FeeBps)
+        .unwrap_or(0);
+    let fee = amount
+        .checked_mul(i128::from(fee_bps))
+        .ok_or(HostileTokenError::Overflow)?
+        / 10_000;
+    let received = amount - fee;
+
+    let to_balance = read_hostile_balance(env, to);
+    let new_to_balance = to_balance
+        .checked_add(received)
+        .ok_or(HostileTokenError::Overflow)?;
+    env.storage().persistent().set(
+        &HostileTokenKey::Balance(from.clone()),
+        &(from_balance - amount),
+    );
+    env.storage()
+        .persistent()
+        .set(&HostileTokenKey::Balance(to.clone()), &new_to_balance);
+    Ok(())
+}
+
+struct HostileCtx<'a> {
+    registry: KeyLeaseRegistryClient<'a>,
+    token: HostileTokenClient<'a>,
+    provider: Address,
+    consumer: Address,
+}
+
+impl HostileCtx<'_> {
+    fn registry_id(&self) -> Address {
+        self.registry.address.clone()
+    }
+}
+
+/// Deploy a [`HostileToken`] and registry, wire them together, and fund the consumer.
+fn setup_hostile(env: &Env) -> (HostileCtx<'_>, u64) {
+    env.mock_all_auths();
+    let admin = Address::generate(env);
+    let provider = Address::generate(env);
+    let consumer = Address::generate(env);
+
+    let token_id = env.register(HostileToken, ());
+    let token = HostileTokenClient::new(env, &token_id);
+
+    let registry_id = env.register(KeyLeaseRegistry, ());
+    let registry = KeyLeaseRegistryClient::new(env, &registry_id);
+    registry.init(&admin);
+    registry.set_token(&admin, &token_id);
+    token.mint(&consumer, &FUNDING);
+
+    let service_id = registry.register_service(&provider, &RATE, &endpoint_hash(env));
+    (
+        HostileCtx {
+            registry,
+            token,
+            provider,
+            consumer,
+        },
+        service_id,
+    )
+}
 
 struct Ctx<'a> {
     registry: KeyLeaseRegistryClient<'a>,
@@ -683,9 +933,8 @@ fn test_lease_written_before_created_at_still_reads_and_settles() {
 #[test]
 fn test_fee_on_transfer_deposit_is_rejected_atomically() {
     let env = Env::default();
-    let ctx = setup(&env);
-    let service_id = register_default_service(&env, &ctx);
-    ctx.token.set_transfer_fee_bps(&ctx.admin, &1_000);
+    let (ctx, service_id) = setup_hostile(&env);
+    ctx.token.set_fee_bps(&1_000);
 
     assert_eq!(
         ctx.registry
@@ -700,15 +949,14 @@ fn test_fee_on_transfer_deposit_is_rejected_atomically() {
 #[test]
 fn test_fee_on_transfer_payout_is_rejected_atomically() {
     let env = Env::default();
-    let ctx = setup(&env);
-    let service_id = register_default_service(&env, &ctx);
+    let (ctx, service_id) = setup_hostile(&env);
     let lease_id = ctx
         .registry
         .create_lease(&ctx.consumer, &service_id, &10, &3_600);
 
     env.ledger().set_timestamp(4_601);
     ctx.registry.settle_lease(&ctx.provider, &lease_id, &10);
-    ctx.token.set_transfer_fee_bps(&ctx.admin, &1_000);
+    ctx.token.set_fee_bps(&1_000);
 
     env.ledger()
         .set_timestamp(ctx.registry.get_settlement(&lease_id).challengeable_until);
@@ -730,15 +978,14 @@ fn test_fee_on_transfer_payout_is_rejected_atomically() {
 #[test]
 fn test_fee_on_transfer_refund_is_rejected_atomically() {
     let env = Env::default();
-    let ctx = setup(&env);
-    let service_id = register_default_service(&env, &ctx);
+    let (ctx, service_id) = setup_hostile(&env);
     let lease_id = ctx
         .registry
         .create_lease(&ctx.consumer, &service_id, &10, &3_600);
 
     env.ledger().set_timestamp(4_601);
     ctx.registry.settle_lease(&ctx.provider, &lease_id, &0);
-    ctx.token.set_transfer_fee_bps(&ctx.admin, &1_000);
+    ctx.token.set_fee_bps(&1_000);
 
     env.ledger()
         .set_timestamp(ctx.registry.get_settlement(&lease_id).challengeable_until);
@@ -758,12 +1005,11 @@ fn test_fee_on_transfer_refund_is_rejected_atomically() {
 #[test]
 fn test_fee_on_transfer_revocation_refund_is_rejected_atomically() {
     let env = Env::default();
-    let ctx = setup(&env);
-    let service_id = register_default_service(&env, &ctx);
+    let (ctx, service_id) = setup_hostile(&env);
     let lease_id = ctx
         .registry
         .create_lease(&ctx.consumer, &service_id, &10, &3_600);
-    ctx.token.set_transfer_fee_bps(&ctx.admin, &1_000);
+    ctx.token.set_fee_bps(&1_000);
 
     env.ledger().set_timestamp(4_600 + GRACE + 1);
     assert_eq!(
@@ -3844,143 +4090,108 @@ fn test_escrow_runs_on_the_stellar_asset_contract() {
 // Re-entrancy hardening (checks-effects-interactions)
 // ---------------------------------------------------------------------------
 
-#[contracttype]
-#[derive(Clone)]
-enum ReentryKey {
-    Registry,
-    Provider,
-    LeaseId,
-    Armed,
-    Blocked,
-    Balance(Address),
-}
-
-/// Error codes returned by the hostile re-entrant test token.
-#[contracterror]
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-#[repr(u32)]
-pub enum ReentrantTokenError {
-    /// The source account does not hold enough tokens.
-    InsufficientBalance = 1,
-    /// An amount was zero or negative where a positive amount is required.
-    InvalidAmount = 2,
-    /// A balance would not fit in `i128` after the operation.
-    Overflow = 3,
-}
-
-/// A hostile SEP-41-shaped token that re-enters `settle_lease` from `transfer`.
-///
-/// It moves real balances so the registry's exact-transfer check passes, but
-/// records whether the re-entrant settlement was rejected. With
-/// checks-effects-interactions the second attempt must fail with
-/// `LeaseAlreadySettled` before any payout is attempted.
-#[contract]
-pub struct ReentrantToken;
-
-#[contractimpl]
-impl ReentrantToken {
-    pub fn arm(env: Env, registry: Address, provider: Address, lease_id: u64) {
-        env.storage()
-            .instance()
-            .set(&ReentryKey::Registry, &registry);
-        env.storage()
-            .instance()
-            .set(&ReentryKey::Provider, &provider);
-        env.storage()
-            .instance()
-            .set(&ReentryKey::LeaseId, &lease_id);
-        env.storage().instance().set(&ReentryKey::Armed, &true);
-        env.storage().instance().set(&ReentryKey::Blocked, &false);
-    }
-
-    pub fn mint(env: Env, to: Address, amount: i128) {
-        let balance = read_reentrant_balance(&env, &to);
-        let balance = balance.checked_add(amount).unwrap();
-        env.storage()
-            .persistent()
-            .set(&ReentryKey::Balance(to), &balance);
-    }
-
-    pub fn balance(env: Env, id: Address) -> i128 {
-        read_reentrant_balance(&env, &id)
-    }
-
-    pub fn transfer(
-        env: Env,
-        from: Address,
-        to: Address,
-        amount: i128,
-    ) -> Result<(), ReentrantTokenError> {
-        from.require_auth();
-        if amount <= 0 {
-            return Err(ReentrantTokenError::InvalidAmount);
-        }
-        let armed: bool = env
-            .storage()
-            .instance()
-            .get(&ReentryKey::Armed)
-            .unwrap_or(false);
-        if !armed {
-            return move_reentrant_balance(&env, &from, &to, amount);
-        }
-
-        // Disarm so the attack is attempted exactly once per settlement.
-        env.storage().instance().set(&ReentryKey::Armed, &false);
-
-        let registry: Address = env.storage().instance().get(&ReentryKey::Registry).unwrap();
-        let provider: Address = env.storage().instance().get(&ReentryKey::Provider).unwrap();
-        let lease_id: u64 = env.storage().instance().get(&ReentryKey::LeaseId).unwrap();
-
-        let client = KeyLeaseRegistryClient::new(&env, &registry);
-        let blocked = client.try_settle_lease(&provider, &lease_id, &0).is_err();
-        env.storage().instance().set(&ReentryKey::Blocked, &blocked);
-        move_reentrant_balance(&env, &from, &to, amount)
-    }
-
-    pub fn blocked(env: Env) -> bool {
-        env.storage()
-            .instance()
-            .get(&ReentryKey::Blocked)
-            .unwrap_or(false)
-    }
-}
-
 #[test]
 fn test_reentrant_token_cannot_settle_a_lease_twice() {
     let env = Env::default();
-    env.mock_all_auths();
     env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_hostile(&env);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
 
-    let admin = Address::generate(&env);
-    let provider = Address::generate(&env);
-    let consumer = Address::generate(&env);
-
-    let token_id = env.register(ReentrantToken, ());
-    let token_client = ReentrantTokenClient::new(&env, &token_id);
-
-    let registry_id = env.register(KeyLeaseRegistry, ());
-    let registry = KeyLeaseRegistryClient::new(&env, &registry_id);
-    registry.init(&admin);
-    registry.set_token(&admin, &token_id);
-    token_client.mint(&consumer, &(RATE * 10));
-
-    let service_id = registry.register_service(&provider, &RATE, &endpoint_hash(&env));
-    let lease_id = registry.create_lease(&consumer, &service_id, &10, &3_600);
-
-    token_client.arm(&registry_id, &provider, &lease_id);
+    ctx.token.arm_reentry(
+        &ctx.registry_id(),
+        &ReentryTarget::SettleLease(ctx.provider.clone(), lease_id),
+    );
     env.ledger().set_timestamp(4_601);
-    registry.settle_lease(&provider, &lease_id, &10);
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &10);
 
     // Proposing moves no funds; the re-entrant token is exercised when the
     // settlement is finalized.
     env.ledger().set_timestamp(4_601 + CHALLENGE_WINDOW_SECS);
-    registry.finalize_settlement(&lease_id);
+    ctx.registry.finalize_settlement(&lease_id);
 
     assert!(
-        token_client.blocked(),
+        ctx.token.blocked(),
+        "re-entrant settle_lease should have been rejected"
+    );
+    assert!(ctx.registry.get_lease(&lease_id).settled);
+}
+
+#[test]
+fn test_reentrant_token_cannot_finalize_settlement_twice() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_hostile(&env);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+
+    env.ledger().set_timestamp(4_601);
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &6);
+
+    ctx.token.arm_reentry(
+        &ctx.registry_id(),
+        &ReentryTarget::FinalizeSettlement(lease_id),
+    );
+    env.ledger().set_timestamp(4_601 + CHALLENGE_WINDOW_SECS);
+    ctx.registry.finalize_settlement(&lease_id);
+
+    assert!(
+        ctx.token.blocked(),
         "re-entrant finalize_settlement should have been rejected"
     );
-    assert!(registry.get_lease(&lease_id).settled);
+    assert_eq!(ctx.token.balance(&ctx.provider), RATE * 6);
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - RATE * 6);
+}
+
+#[test]
+fn test_reentrant_token_cannot_revoke_expired_lease_twice() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_hostile(&env);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+
+    ctx.token.arm_reentry(
+        &ctx.registry_id(),
+        &ReentryTarget::RevokeExpiredLease(ctx.consumer.clone(), lease_id),
+    );
+    env.ledger().set_timestamp(4_600 + GRACE + 1);
+    ctx.registry.revoke_expired_lease(&ctx.consumer, &lease_id);
+
+    assert!(
+        ctx.token.blocked(),
+        "re-entrant revoke_expired_lease should have been rejected"
+    );
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+}
+
+#[test]
+fn test_reentrant_token_cannot_approve_early_cancel_twice() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_hostile(&env);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    ctx.registry.request_early_cancel(&ctx.consumer, &lease_id);
+
+    ctx.token.arm_reentry(
+        &ctx.registry_id(),
+        &ReentryTarget::ApproveEarlyCancellation(ctx.provider.clone(), lease_id, 4),
+    );
+    ctx.registry
+        .approve_early_cancel(&ctx.provider, &lease_id, &4);
+
+    assert!(
+        ctx.token.blocked(),
+        "re-entrant approve_early_cancel should have been rejected"
+    );
+    assert_eq!(ctx.token.balance(&ctx.provider), RATE * 4);
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - RATE * 4);
 }
 
 // ---------------------------------------------------------------------------
@@ -6692,36 +6903,6 @@ fn test_pause_and_unpause_are_admin_only() {
     assert!(ctx.registry.is_paused());
 }
 
-fn move_reentrant_balance(
-    env: &Env,
-    from: &Address,
-    to: &Address,
-    amount: i128,
-) -> Result<(), ReentrantTokenError> {
-    let from_balance = read_reentrant_balance(env, from);
-    if from_balance < amount {
-        return Err(ReentrantTokenError::InsufficientBalance);
-    }
-    let to_balance = read_reentrant_balance(env, to);
-    let new_to_balance = to_balance
-        .checked_add(amount)
-        .ok_or(ReentrantTokenError::Overflow)?;
-    env.storage()
-        .persistent()
-        .set(&ReentryKey::Balance(from.clone()), &(from_balance - amount));
-    env.storage()
-        .persistent()
-        .set(&ReentryKey::Balance(to.clone()), &new_to_balance);
-    Ok(())
-}
-
-fn read_reentrant_balance(env: &Env, id: &Address) -> i128 {
-    env.storage()
-        .persistent()
-        .get(&ReentryKey::Balance(id.clone()))
-        .unwrap_or(0)
-}
-
 #[test]
 fn test_paused_contract_blocks_new_commitments_only() {
     let env = Env::default();
@@ -6808,5 +6989,434 @@ fn test_paused_contract_still_releases_settlement_and_revocation_refunds() {
     assert_eq!(
         ctx.token.balance(&ctx.consumer),
         consumer_before + RATE * 6 + RATE * 10
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Property / model test: service_stats == sum of finalized settlements (#318)
+// ---------------------------------------------------------------------------
+
+struct XorShift64(u64);
+
+impl XorShift64 {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn range(&mut self, upper: usize) -> usize {
+        (self.next() as usize) % upper
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ModelLeaseState {
+    Active,
+    Pending {
+        verified_calls: u32,
+        payout: i128,
+        challengeable_until: u64,
+    },
+    Challenged {
+        verified_calls: u32,
+        payout: i128,
+        challengeable_until: u64,
+    },
+    Finalized,
+    Revoked,
+}
+
+#[derive(Clone, Debug)]
+struct ModelLease {
+    id: u64,
+    service_idx: usize,
+    allocated_calls: u32,
+    rate_per_call: i128,
+    expires_at: u64,
+    state: ModelLeaseState,
+}
+
+fn assert_service_stats_match_model(
+    ctx: &Ctx<'_>,
+    service_ids: &[u64],
+    expected: &[ServiceStats],
+    context: &str,
+) {
+    for (idx, (&service_id, model)) in service_ids.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(
+            ctx.registry.service_stats(&service_id),
+            *model,
+            "service_stats diverged for service[{idx}] (id={service_id}) after {context}"
+        );
+    }
+}
+
+fn run_service_stats_model(seed: u64, steps: usize) {
+    let env = Env::default();
+    let mut now: u64 = 1_000;
+    env.ledger().set_timestamp(now);
+
+    let ctx = setup(&env);
+    // Give the consumer plenty of balance for many leases across services.
+    ctx.token.mint(&ctx.consumer, &(FUNDING * 100));
+
+    let rates = [RATE, RATE * 3, RATE * 7];
+    let mut service_ids = std::vec::Vec::new();
+    let mut expected = std::vec::Vec::new();
+    for (i, &rate) in rates.iter().enumerate() {
+        let mut hash_bytes = [0u8; 32];
+        hash_bytes[0] = (i as u8) + 1;
+        let sid = ctx.registry.register_service(
+            &ctx.provider,
+            &rate,
+            &BytesN::from_array(&env, &hash_bytes),
+        );
+        service_ids.push(sid);
+        expected.push(ServiceStats {
+            settled_leases: 0,
+            settled_calls: 0,
+            total_payout: 0,
+        });
+    }
+
+    let mut rng = XorShift64(seed);
+    let mut leases: std::vec::Vec<ModelLease> = std::vec::Vec::new();
+
+    assert_service_stats_match_model(&ctx, &service_ids, &expected, "initial setup");
+
+    for step in 0..steps {
+        let op = if leases.is_empty() { 0 } else { rng.range(8) };
+
+        match op {
+            // 0: create_lease
+            0 => {
+                let s_idx = rng.range(service_ids.len());
+                let calls = (rng.range(15) as u32) + 1;
+                let duration = ((rng.range(10) as u64) + 1) * 300;
+                let lease_id = ctx.registry.create_lease(
+                    &ctx.consumer,
+                    &service_ids[s_idx],
+                    &calls,
+                    &duration,
+                );
+                leases.push(ModelLease {
+                    id: lease_id,
+                    service_idx: s_idx,
+                    allocated_calls: calls,
+                    rate_per_call: rates[s_idx],
+                    expires_at: now + duration,
+                    state: ModelLeaseState::Active,
+                });
+            }
+            // 1: settle_lease (pending settlement — must NOT change service_stats)
+            1 => {
+                if let Some(lease) = leases
+                    .iter_mut()
+                    .find(|l| l.state == ModelLeaseState::Active)
+                {
+                    let verified = rng.range((lease.allocated_calls as usize) + 1) as u32;
+                    if verified < lease.allocated_calls && now < lease.expires_at {
+                        now = lease.expires_at;
+                        env.ledger().set_timestamp(now);
+                    }
+                    ctx.registry
+                        .settle_lease(&ctx.provider, &lease.id, &verified);
+                    let payout = lease.rate_per_call * i128::from(verified);
+                    lease.state = ModelLeaseState::Pending {
+                        verified_calls: verified,
+                        payout,
+                        challengeable_until: now + CHALLENGE_WINDOW_SECS,
+                    };
+                }
+            }
+            // 2: challenge_settlement (must NOT change service_stats)
+            2 => {
+                if let Some(lease) = leases.iter_mut().find(|l| {
+                    matches!(
+                        l.state,
+                        ModelLeaseState::Pending {
+                            challengeable_until,
+                            ..
+                        } if now < challengeable_until
+                    )
+                }) {
+                    ctx.registry.challenge_settlement(
+                        &ctx.consumer,
+                        &lease.id,
+                        &evidence_hash(&env),
+                    );
+                    if let ModelLeaseState::Pending {
+                        verified_calls,
+                        payout,
+                        challengeable_until,
+                    } = lease.state
+                    {
+                        lease.state = ModelLeaseState::Challenged {
+                            verified_calls,
+                            payout,
+                            challengeable_until,
+                        };
+                    }
+                }
+            }
+            // 3: cancel_challenge (must NOT change service_stats)
+            3 => {
+                if let Some(lease) = leases
+                    .iter_mut()
+                    .find(|l| matches!(l.state, ModelLeaseState::Challenged { .. }))
+                {
+                    ctx.registry.cancel_challenge(&ctx.consumer, &lease.id);
+                    if let ModelLeaseState::Challenged {
+                        verified_calls,
+                        payout,
+                        challengeable_until,
+                    } = lease.state
+                    {
+                        lease.state = ModelLeaseState::Pending {
+                            verified_calls,
+                            payout,
+                            challengeable_until,
+                        };
+                    }
+                }
+            }
+            // 4: resolve_challenge (uphold or reject)
+            4 => {
+                if let Some(lease) = leases
+                    .iter_mut()
+                    .find(|l| matches!(l.state, ModelLeaseState::Challenged { .. }))
+                {
+                    let upheld = rng.range(2) == 0;
+                    ctx.registry
+                        .resolve_challenge(&ctx.admin, &lease.id, &upheld);
+                    if let ModelLeaseState::Challenged {
+                        verified_calls,
+                        payout,
+                        ..
+                    } = lease.state
+                    {
+                        let stats = &mut expected[lease.service_idx];
+                        stats.settled_leases += 1;
+                        if !upheld && payout > 0 {
+                            stats.settled_calls += u64::from(verified_calls);
+                            stats.total_payout += payout;
+                        }
+                        lease.state = ModelLeaseState::Finalized;
+                    }
+                }
+            }
+            // 5: finalize_settlement
+            5 => {
+                if let Some(lease) = leases
+                    .iter_mut()
+                    .find(|l| matches!(l.state, ModelLeaseState::Pending { .. }))
+                {
+                    if let ModelLeaseState::Pending {
+                        verified_calls,
+                        payout,
+                        challengeable_until,
+                    } = lease.state
+                    {
+                        if now < challengeable_until {
+                            now = challengeable_until;
+                            env.ledger().set_timestamp(now);
+                        }
+                        ctx.registry.finalize_settlement(&lease.id);
+                        let stats = &mut expected[lease.service_idx];
+                        stats.settled_leases += 1;
+                        if payout > 0 {
+                            stats.settled_calls += u64::from(verified_calls);
+                            stats.total_payout += payout;
+                        }
+                        lease.state = ModelLeaseState::Finalized;
+                    }
+                }
+            }
+            // 6: early cancellation (request + approve)
+            6 => {
+                if let Some(lease) = leases
+                    .iter_mut()
+                    .find(|l| l.state == ModelLeaseState::Active && now < l.expires_at)
+                {
+                    let verified = rng.range((lease.allocated_calls as usize) + 1) as u32;
+                    ctx.registry.request_early_cancel(&ctx.consumer, &lease.id);
+                    ctx.registry
+                        .approve_early_cancel(&ctx.provider, &lease.id, &verified);
+                    let payout = lease.rate_per_call * i128::from(verified);
+                    let stats = &mut expected[lease.service_idx];
+                    stats.settled_leases += 1;
+                    if payout > 0 {
+                        stats.settled_calls += u64::from(verified);
+                        stats.total_payout += payout;
+                    }
+                    lease.state = ModelLeaseState::Finalized;
+                }
+            }
+            // 7: revoke_expired_lease (must NOT change service_stats)
+            _ => {
+                if let Some(lease) = leases
+                    .iter_mut()
+                    .find(|l| l.state == ModelLeaseState::Active)
+                {
+                    let revoke_at = lease.expires_at + GRACE + 1;
+                    if now < revoke_at {
+                        now = revoke_at;
+                        env.ledger().set_timestamp(now);
+                    }
+                    ctx.registry.revoke_expired_lease(&ctx.consumer, &lease.id);
+                    lease.state = ModelLeaseState::Revoked;
+                }
+            }
+        }
+
+        assert_service_stats_match_model(
+            &ctx,
+            &service_ids,
+            &expected,
+            &std::format!("seed={seed} step={step} op={op}"),
+        );
+    }
+}
+
+#[test]
+fn test_service_stats_property_model_matches_finalized_settlements() {
+    for seed in [
+        0x1234_5678_9abc_def0,
+        0xfeed_face_cafe_babe,
+        0xdead_beef_0000_0318,
+        0x0000_0001_0000_0002,
+        0xa5a5_5a5a_f0f0_0f0f,
+    ] {
+        run_service_stats_model(seed, 60);
+    }
+}
+
+#[test]
+fn test_service_stats_model_regression_mixed_lifecycle() {
+    // Deterministic regression covering every transition across two services,
+    // explicitly verifying that revocations and pending/challenged settlements
+    // are excluded until finalized.
+    let env = Env::default();
+    let mut now = 1_000;
+    env.ledger().set_timestamp(now);
+    let ctx = setup(&env);
+
+    let s1 = ctx
+        .registry
+        .register_service(&ctx.provider, &RATE, &endpoint_hash(&env));
+    let mut hash2 = [0u8; 32];
+    hash2[0] = 2;
+    let s2 = ctx.registry.register_service(
+        &ctx.provider,
+        &(RATE * 5),
+        &BytesN::from_array(&env, &hash2),
+    );
+
+    // 1. Pending settlement on s1: excluded from service_stats.
+    let l_pending = ctx.registry.create_lease(&ctx.consumer, &s1, &10, &1_000);
+    now += 1_000;
+    env.ledger().set_timestamp(now);
+    ctx.registry.settle_lease(&ctx.provider, &l_pending, &7);
+    assert_eq!(
+        ctx.registry.service_stats(&s1),
+        ServiceStats {
+            settled_leases: 0,
+            settled_calls: 0,
+            total_payout: 0,
+        }
+    );
+
+    // 2. Challenge -> cancel -> finalize on s1: counted only on finalize.
+    ctx.registry
+        .challenge_settlement(&ctx.consumer, &l_pending, &evidence_hash(&env));
+    ctx.registry.cancel_challenge(&ctx.consumer, &l_pending);
+    assert_eq!(ctx.registry.service_stats(&s1).settled_leases, 0);
+    now += CHALLENGE_WINDOW_SECS;
+    env.ledger().set_timestamp(now);
+    ctx.registry.finalize_settlement(&l_pending);
+    assert_eq!(
+        ctx.registry.service_stats(&s1),
+        ServiceStats {
+            settled_leases: 1,
+            settled_calls: 7,
+            total_payout: RATE * 7,
+        }
+    );
+
+    // 3. Challenge upheld on s1: settled_leases increments, calls and payout stay unchanged.
+    let l_upheld = ctx.registry.create_lease(&ctx.consumer, &s1, &5, &500);
+    now += 500;
+    env.ledger().set_timestamp(now);
+    ctx.registry.settle_lease(&ctx.provider, &l_upheld, &5);
+    ctx.registry
+        .challenge_settlement(&ctx.consumer, &l_upheld, &evidence_hash(&env));
+    ctx.registry.resolve_challenge(&ctx.admin, &l_upheld, &true);
+    assert_eq!(
+        ctx.registry.service_stats(&s1),
+        ServiceStats {
+            settled_leases: 2,
+            settled_calls: 7,
+            total_payout: RATE * 7,
+        }
+    );
+
+    // 4. Challenge rejected on s2: counted with full verified calls and payout.
+    let l_rejected = ctx.registry.create_lease(&ctx.consumer, &s2, &4, &500);
+    now += 500;
+    env.ledger().set_timestamp(now);
+    ctx.registry.settle_lease(&ctx.provider, &l_rejected, &3);
+    ctx.registry
+        .challenge_settlement(&ctx.consumer, &l_rejected, &evidence_hash(&env));
+    ctx.registry
+        .resolve_challenge(&ctx.admin, &l_rejected, &false);
+    assert_eq!(
+        ctx.registry.service_stats(&s2),
+        ServiceStats {
+            settled_leases: 1,
+            settled_calls: 3,
+            total_payout: RATE * 5 * 3,
+        }
+    );
+
+    // 5. Early cancellation approved on s2: counted immediately.
+    let l_early = ctx.registry.create_lease(&ctx.consumer, &s2, &6, &1_000);
+    ctx.registry.request_early_cancel(&ctx.consumer, &l_early);
+    ctx.registry
+        .approve_early_cancel(&ctx.provider, &l_early, &2);
+    assert_eq!(
+        ctx.registry.service_stats(&s2),
+        ServiceStats {
+            settled_leases: 2,
+            settled_calls: 5,
+            total_payout: RATE * 5 * 5,
+        }
+    );
+
+    // 6. Revoked expired lease on s1 and s2: excluded from both.
+    let l_rev1 = ctx.registry.create_lease(&ctx.consumer, &s1, &8, &500);
+    let l_rev2 = ctx.registry.create_lease(&ctx.consumer, &s2, &8, &500);
+    now += 500 + GRACE + 1;
+    env.ledger().set_timestamp(now);
+    ctx.registry.revoke_expired_lease(&ctx.consumer, &l_rev1);
+    ctx.registry.revoke_expired_lease(&ctx.consumer, &l_rev2);
+    assert_eq!(
+        ctx.registry.service_stats(&s1),
+        ServiceStats {
+            settled_leases: 2,
+            settled_calls: 7,
+            total_payout: RATE * 7,
+        }
+    );
+    assert_eq!(
+        ctx.registry.service_stats(&s2),
+        ServiceStats {
+            settled_leases: 2,
+            settled_calls: 5,
+            total_payout: RATE * 5 * 5,
+        }
     );
 }

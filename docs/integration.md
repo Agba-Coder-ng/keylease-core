@@ -466,9 +466,11 @@ that is being read and not written for the length of its horizon.
 ### Runnable Event Indexer Example
 
 An example event indexer is provided in [`examples/indexer`](../examples/indexer).
-It polls Soroban RPC `getEvents` for `lease_created` and `lease_settled` contract events,
-maintains a local file-based lease ledger (`lease_ledger.json`), and prints payouts and refunds
-when leases settle.
+It polls Soroban RPC `getEvents` across every contract lifecycle event in
+`contracts/registry/src/events.rs`, maintains a local file-based projection
+(`lease_ledger.json`) of leases, services, admin/upgrade state, and emergency
+pause status, and reconciles proposals, challenges, transfers, early
+cancellations, settlements, and revocations.
 
 Because indexing relies purely on reading historical and live RPC event logs,
 **no secret keys or transaction signing are required**—any read-only identity or anonymous client
@@ -544,28 +546,21 @@ rename) to `--ledger-file` (or `KEYLEASE_LEDGER_PATH`, default `lease_ledger.jso
 
 The indexer matches on the contract's real event structure:
 
-- **Topic 0**: Event name symbol (for example `lease_created`, `lease_settled`,
-  `lease_transferred`, `lease_cancelled`, `lease_revoked`, and all service or
-  admin lifecycle events).
-- **Topic 1**: Entity identifier (`u64` `lease_id` or `service_id`, when marked `#[topic]`).
-- **Value**: Event data map carrying `schema_version` (`1` today) and the
-  typed payload fields defined in `contracts/registry/src/events.rs`, such as:
-  - `lease_created`: `schema_version`, `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit`, `rate_per_call`.
-  - `lease_settled`: `schema_version`, `provider`, `verified_calls`, `payout`, `protocol_fee`, `refund`.
+- **Topic 0**: Event name symbol (all 29 contract events: admin/configuration,
+  pause/unpause, upgrade/migration, service lifecycle/attestor, lease creation/
+  delegation/transfer, early cancellation, settlement proposal, challenges,
+  final settlement, and revocation).
+- **Topic 1**: `lease_id` or `service_id` (`u64`) for lease and service events;
+  admin, upgrade, and pause events carry no secondary topic.
+- **Value**: Event data map carrying `schema_version` (`0` when absent, up to
+  `1`) plus the event's typed fields.
 
-When a `lease_settled`, `lease_cancelled`, or `lease_revoked` event is observed, the indexer
-reconciles the stored record, updates its status, and outputs the recorded payout and refund amounts.
-
-#### Running the Event Fixture Tests
-
-Fixture tests in [`examples/indexer/tests/event_fixtures.rs`](../examples/indexer/tests/event_fixtures.rs)
-exercise all contract event types (using [`examples/indexer/fixtures/contract_events.json`](../examples/indexer/fixtures/contract_events.json)),
-malformed/unknown payload rejection ([`examples/indexer/fixtures/malformed_events.json`](../examples/indexer/fixtures/malformed_events.json)),
-and checkpoint persistence. Run them from the repository root:
-
-```bash
-cargo test --manifest-path examples/indexer/Cargo.toml
-```
+Each parsed event updates the in-memory `LeaseLedger` projection deterministically:
+`lease_transferred` updates `consumer` and clears any pending cancellation
+request, `lease_settlement_proposed` and `lease_challenged` record pending and
+disputed state without marking funds finalized, and `lease_settled`,
+`lease_cancelled`, and `lease_revoked` close the lease and record final payouts
+and refunds.
 
 ## Settling
 
