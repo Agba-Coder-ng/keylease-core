@@ -740,6 +740,57 @@ Pause or resume **new** leases for a service.
 - **Notes:** existing leases stay valid and settleable. Deactivation only blocks
   `create_lease`.
 
+### `update_service`
+
+```rust
+pub fn update_service(
+    env: Env,
+    provider: Address,
+    service_id: u64,
+    rate_per_call: i128,
+    endpoint_hash: BytesN<32>,
+) -> Result<(), Error>
+```
+
+Update `rate_per_call` and `endpoint_hash` for an existing service.
+
+- **Caller / auth:** `provider`, and it must own the service.
+- **Preconditions:** `0 < rate_per_call ≤ MAX_RATE_PER_CALL`, schema matches.
+- **State:** updates `Service(service_id)` and extends its TTL via
+  `save_service`.
+- **Events:** `service_rate_updated { schema_version, service_id, provider,
+  rate_per_call, endpoint_hash }`.
+- **Errors:** `ServiceNotFound`, `Unauthorized`, `InvalidRate`, `RateTooHigh`,
+  `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
+- **Notes:** existing leases keep their original `rate_per_call` and
+  `locked_deposit`; only new leases use the updated rate.
+
+### `set_service_attestor`
+
+```rust
+pub fn set_service_attestor(
+    env: Env,
+    provider: Address,
+    service_id: u64,
+    attestor: Option<BytesN<32>>,
+) -> Result<(), Error>
+```
+
+Configure or clear the Ed25519 attestor public key required to settle a
+service's leases.
+
+- **Caller / auth:** `provider`, and it must own the service.
+- **Preconditions:** schema matches; `service_id` exists and belongs to
+  `provider`.
+- **State:** sets or clears `ServiceAttestor(service_id)`.
+- **Events:** `service_attestor_set { schema_version, service_id, provider,
+  attestor }`.
+- **Errors:** `ServiceNotFound`, `Unauthorized`, `SchemaMigrationRequired`,
+  `SchemaVersionUnsupported`.
+- **Notes:** when `Some(key)` is set, `settle_lease` returns
+  `AttestationRequired` and settlements must use `settle_lease_attested`. Passing
+  `None` disables the requirement for every unsettled lease on the service.
+
 ---
 
 ## Leases
@@ -975,6 +1026,37 @@ Propose a settlement and open the consumer challenge window. No funds move yet.
   that refund, and a revoked lease pays no fee. The service's cumulative totals
   are written only when funds actually leave escrow, so a challenged or
   still-pending proposal never inflates reported revenue.
+
+### `settle_lease_attested`
+
+```rust
+pub fn settle_lease_attested(
+    env: Env,
+    provider: Address,
+    lease_id: u64,
+    verified_calls: u32,
+    attestation: UsageAttestation,
+) -> Result<(), Error>
+```
+
+Propose a settlement using an Ed25519 usage attestation signed by the service's
+configured attestor.
+
+- **Caller / auth:** `provider`, and it must own the lease's service.
+- **Preconditions:** schema matches; `attestation.valid_until >= now`;
+  `attestation` names `lease_id`, `service_id` and `verified_calls`;
+  `ServiceAttestor(service_id)` is configured; `ed25519_verify` succeeds over
+  `usage_attestation_message`; and all `settle_lease` preconditions hold.
+- **Effects:** identical to `settle_lease` — writes `Settlement(lease_id)` and
+  opens the 24-hour challenge window without moving funds yet.
+- **Events:** `lease_settlement_proposed { schema_version, lease_id, provider,
+  verified_calls, payout, refund, challengeable_until }`.
+- **Errors:** `LeaseNotFound`, `AttestationStale`, `AttestationMismatch`,
+  `AttestorNotConfigured`, `LeaseAlreadySettled`, `InvalidCalls`, `Unauthorized`,
+  `LeaseNotSettleable`, `Overflow`, `FeeTooHigh`, `FeeRecipientNotSet`,
+  `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
+- **Notes:** an invalid Ed25519 signature aborts inside the Soroban host crypto
+  primitive before any state writes or token transfers.
 
 ### `finalize_settlement`
 

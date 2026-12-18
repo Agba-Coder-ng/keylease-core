@@ -1285,9 +1285,10 @@ USAGE:
 OPTIONS:
     --rpc-url <URL>           Soroban RPC URL [default: https://soroban-testnet.stellar.org]
     --contract-id <ID>        KeyLeaseRegistry contract ID on Stellar
-    --start-ledger <N>        Starting ledger sequence number [default: 0]
+    --start-ledger <N>        Starting ledger sequence number (overrides saved cursor)
     --ledger-file <PATH>      File path to persist the lease ledger [default: lease_ledger.json]
     --fixture <FILE>          Read events from a local JSON fixture file (offline mode)
+    --reset                   Ignore any existing checkpoint file and start from scratch
     --once                    Poll once and exit instead of continuous loop
     --poll-interval <SECS>    Interval in seconds between RPC polls [default: 5]
     -h, --help                Print this help information
@@ -1303,8 +1304,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "CCEZYHUJUICXVPLH6UC2OFZL2RG23QQ7EMZOWE32WVQPT25DCTIAFH62".to_string());
     let mut ledger_file =
         std::env::var("KEYLEASE_LEDGER_PATH").unwrap_or_else(|_| "lease_ledger.json".to_string());
-    let mut start_ledger: u32 = 0;
+    let mut explicit_start_ledger: Option<u32> = None;
     let mut fixture_file: Option<PathBuf> = None;
+    let mut reset_state = false;
     let mut once = false;
     let mut poll_interval_secs: u64 = 5;
 
@@ -1320,7 +1322,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 i += 2;
             }
             "--start-ledger" if i + 1 < args.len() => {
-                start_ledger = args[i + 1].parse().unwrap_or(0);
+                let val: u32 = args[i + 1].parse().unwrap_or_else(|e| {
+                    eprintln!("Invalid --start-ledger '{}': {e}", args[i + 1]);
+                    std::process::exit(1);
+                });
+                explicit_start_ledger = Some(val);
                 i += 2;
             }
             "--ledger-file" if i + 1 < args.len() => {
@@ -1331,12 +1337,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 fixture_file = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--reset" => {
+                reset_state = true;
+                i += 1;
+            }
             "--once" => {
                 once = true;
                 i += 1;
             }
             "--poll-interval" if i + 1 < args.len() => {
-                poll_interval_secs = args[i + 1].parse().unwrap_or(5);
+                poll_interval_secs = args[i + 1].parse().unwrap_or_else(|e| {
+                    eprintln!("Invalid --poll-interval '{}': {e}", args[i + 1]);
+                    std::process::exit(1);
+                });
                 i += 2;
             }
             "-h" | "--help" => {
@@ -1351,10 +1364,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let mut ledger = LeaseLedger::load_or_create(&ledger_file)?;
-    if start_ledger == 0 && ledger.last_indexed_ledger > 0 {
-        start_ledger = ledger.last_indexed_ledger + 1;
-    }
+    let mut ledger = if reset_state {
+        println!("Resetting indexer state for {ledger_file}");
+        LeaseLedger::new()
+    } else {
+        match LeaseLedger::load_or_create(&ledger_file) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                eprintln!("Failed to load checkpoint: {e}");
+                std::process::exit(1);
+            }
+        }
+    };
+
+    let start_ledger = ledger.resolve_start_ledger(explicit_start_ledger);
 
     if let Some(fixture) = fixture_file {
         println!("Reading events from fixture: {}", fixture.display());
@@ -1364,6 +1387,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let seq = event.ledger.unwrap_or(0);
             if let Some(parsed) = parse_event(&event) {
                 ledger.apply_event(&parsed, seq);
+            } else {
+                ledger.advance_cursor(seq);
             }
         }
         ledger.save(&ledger_file)?;
@@ -1379,7 +1404,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Starting KeyLease event indexer (read-only mode, no secret keys required)");
     println!("RPC URL:      {rpc_url}");
     println!("Contract ID:  {contract_id}");
-    println!("Start ledger: {start_ledger}");
+    if explicit_start_ledger.is_none() && ledger.last_indexed_ledger > 0 {
+        println!(
+            "Resume cursor: ledger {} (last indexed: {})",
+            start_ledger, ledger.last_indexed_ledger
+        );
+    } else {
+        println!("Start ledger: {start_ledger}");
+    }
     println!("Ledger store: {ledger_file}");
 
     let mut current_ledger = start_ledger;
@@ -1410,6 +1442,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let seq = raw_ev.ledger.unwrap_or(current_ledger);
                             if let Some(parsed) = parse_event(&raw_ev) {
                                 ledger.apply_event(&parsed, seq);
+                            } else {
+                                ledger.advance_cursor(seq);
                             }
                             if seq >= current_ledger {
                                 current_ledger = seq + 1;
@@ -1419,6 +1453,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if let Some(latest) = resp_val["result"]["latestLedger"].as_u64() {
                     let latest = latest as u32;
+                    ledger.advance_cursor(latest);
                     if current_ledger <= latest {
                         current_ledger = latest + 1;
                     }
