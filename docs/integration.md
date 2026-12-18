@@ -544,14 +544,28 @@ rename) to `--ledger-file` (or `KEYLEASE_LEDGER_PATH`, default `lease_ledger.jso
 
 The indexer matches on the contract's real event structure:
 
-- **Topic 0**: Event name symbol (`lease_created` or `lease_settled`).
-- **Topic 1**: Lease identifier (`u64`).
-- **Value**: Event data map containing:
-  - `lease_created`: `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit`.
-  - `lease_settled`: `provider`, `verified_calls`, `payout`, `protocol_fee`, `refund`.
+- **Topic 0**: Event name symbol (for example `lease_created`, `lease_settled`,
+  `lease_transferred`, `lease_cancelled`, `lease_revoked`, and all service or
+  admin lifecycle events).
+- **Topic 1**: Entity identifier (`u64` `lease_id` or `service_id`, when marked `#[topic]`).
+- **Value**: Event data map carrying `schema_version` (`1` today) and the
+  typed payload fields defined in `contracts/registry/src/events.rs`, such as:
+  - `lease_created`: `schema_version`, `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit`, `rate_per_call`.
+  - `lease_settled`: `schema_version`, `provider`, `verified_calls`, `payout`, `protocol_fee`, `refund`.
 
-When a `lease_settled` event is observed, the indexer reconciles the stored record, updates its status
-to `Settled`, and outputs the recorded payout and refund amounts.
+When a `lease_settled`, `lease_cancelled`, or `lease_revoked` event is observed, the indexer
+reconciles the stored record, updates its status, and outputs the recorded payout and refund amounts.
+
+#### Running the Event Fixture Tests
+
+Fixture tests in [`examples/indexer/tests/event_fixtures.rs`](../examples/indexer/tests/event_fixtures.rs)
+exercise all contract event types (using [`examples/indexer/fixtures/contract_events.json`](../examples/indexer/fixtures/contract_events.json)),
+malformed/unknown payload rejection ([`examples/indexer/fixtures/malformed_events.json`](../examples/indexer/fixtures/malformed_events.json)),
+and checkpoint persistence. Run them from the repository root:
+
+```bash
+cargo test --manifest-path examples/indexer/Cargo.toml
+```
 
 ## Settling
 
