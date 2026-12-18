@@ -27,10 +27,10 @@ use crate::storage::{
 use crate::test_wasm::UPGRADE_TEST_WASM;
 use crate::types::{Service, ServiceStats, UsageAttestation};
 use crate::{
-    Error, KeyLeaseRegistry, KeyLeaseRegistryClient, Lease, LeaseStatus, PendingAdminTransfer,
-    SettlementState, ADMIN_TRANSFER_WINDOW_SECS, CHALLENGE_WINDOW_SECS, MAX_LEASE_DEPOSIT,
-    MAX_LEASE_DURATION_SECS, MAX_PAGE_SIZE, MAX_PROTOCOL_FEE_BPS, MAX_RATE_PER_CALL,
-    SCHEMA_VERSION, UPGRADE_DELAY_SECS,
+    Error, KeyLeaseRegistry, KeyLeaseRegistryClient, Lease, LeaseStatus,
+    PendingAdminTransfer, SettlementState, ADMIN_TRANSFER_WINDOW_SECS,
+    CHALLENGE_WINDOW_SECS, MAX_LEASE_DEPOSIT, MAX_LEASE_DURATION_SECS,
+    MAX_PAGE_SIZE, MAX_PROTOCOL_FEE_BPS, MAX_RATE_PER_CALL, SCHEMA_VERSION, UPGRADE_DELAY_SECS,
 };
 
 /// Per-call rate used across the tests.
