@@ -110,6 +110,7 @@ PROTECTION='{
       "Security Audit",
       "Malware Scan",
       "Contract Reference",
+      "Link Check",
       "Indexer Example"
     ]
   },
