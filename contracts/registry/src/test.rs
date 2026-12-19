@@ -17,20 +17,25 @@ use crate::events::{
     LeaseCancellationRequested, LeaseCancellationWithdrawn, LeaseCancelled,
     LeaseChallengeCancelled, LeaseChallengeResolved, LeaseChallenged, LeaseCreated, LeaseDelegated,
     LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferred, ProtocolFeeSet,
-    RegistryInitialized, SchemaMigrated, ServiceRateUpdated, ServiceRegistered,
-    ServiceStatusChanged, UpgradeCancelled, UpgradeProposed, EVENT_SCHEMA_VERSION,
+    RegistryInitialized, SchemaMigrated, ServiceAttestorsSet, ServiceRateUpdated,
+    ServiceRegistered, ServiceStatusChanged, UpgradeCancelled, UpgradeProposed,
+    EVENT_SCHEMA_VERSION,
 };
 use crate::storage::{
     self, DataKey, LEDGER_BUMP_EXTEND, LEDGER_BUMP_THRESHOLD, LEGACY_SCHEMA_VERSION,
     MAX_ENTRY_TTL_LEDGERS,
 };
+use crate::test_ed25519;
 use crate::test_wasm::UPGRADE_TEST_WASM;
-use crate::types::{Service, ServiceStats, UsageAttestation};
+use crate::types::{
+    AttestorSet, AttestorSignature, Service, ServiceStats, ThresholdUsageAttestation,
+    UsageAttestation,
+};
 use crate::{
-    Error, KeyLeaseRegistry, KeyLeaseRegistryClient, Lease, LeaseStatus, PendingAdminTransfer,
-    SettlementState, ADMIN_TRANSFER_WINDOW_SECS, CHALLENGE_WINDOW_SECS, MAX_LEASE_DEPOSIT,
-    MAX_LEASE_DURATION_SECS, MAX_PAGE_SIZE, MAX_PROTOCOL_FEE_BPS, MAX_RATE_PER_CALL,
-    SCHEMA_VERSION, UPGRADE_DELAY_SECS,
+    usage_attestation_message, Error, KeyLeaseRegistry, KeyLeaseRegistryClient, Lease, LeaseStatus,
+    PendingAdminTransfer, SettlementState, ADMIN_TRANSFER_WINDOW_SECS, CHALLENGE_WINDOW_SECS,
+    MAX_ATTESTOR_SET_SIZE, MAX_LEASE_DEPOSIT, MAX_LEASE_DURATION_SECS, MAX_PAGE_SIZE,
+    MAX_PROTOCOL_FEE_BPS, MAX_RATE_PER_CALL, SCHEMA_VERSION, UPGRADE_DELAY_SECS,
 };
 
 /// Per-call rate used across the tests.
@@ -6110,7 +6115,7 @@ fn test_fresh_counters_start_at_zero_and_move_only_on_success() {
 /// Every published error code with the variant it names, in order. This is the
 /// table in `docs/contract-reference.md`; the two must change together, and only
 /// by appending.
-const ERROR_ABI: [(u32, Error); 48] = [
+const ERROR_ABI: [(u32, Error); 53] = [
     (1, Error::AlreadyInitialized),
     (2, Error::NotInitialized),
     (3, Error::Unauthorized),
@@ -6159,6 +6164,11 @@ const ERROR_ABI: [(u32, Error); 48] = [
     (46, Error::FeeTooHigh),
     (47, Error::FeeRecipientNotSet),
     (48, Error::InvalidFeeRecipient),
+    (49, Error::InvalidAttestorConfig),
+    (50, Error::InsufficientAttestations),
+    (51, Error::DuplicateAttestorSignature),
+    (52, Error::UnknownAttestor),
+    (53, Error::InvalidAttestorOrder),
 ];
 
 #[test]
@@ -6532,6 +6542,21 @@ fn assert_state_changes_stopped(env: &Env, ctx: &Ctx, service_id: u64, lease_id:
     };
     assert_eq!(
         r.try_settle_lease_attested(&ctx.provider, &lease_id, &1, &attestation),
+        Err(Ok(err))
+    );
+    assert_eq!(
+        r.try_set_service_attestors(&ctx.provider, &service_id, &None),
+        Err(Ok(err))
+    );
+    let threshold_attestation = ThresholdUsageAttestation {
+        lease_id,
+        service_id,
+        verified_calls: 1,
+        valid_until: 0,
+        signatures: Vec::new(env),
+    };
+    assert_eq!(
+        r.try_settle_lease_threshold_attested(&ctx.provider, &lease_id, &1, &threshold_attestation),
         Err(Ok(err))
     );
 }
@@ -7799,6 +7824,661 @@ fn test_service_stats_model_regression_mixed_lifecycle() {
             total_payout: RATE * 5 * 5,
         }
     );
+}
+
+// ---------------------------------------------------------------------------
+// M-of-N threshold attestation (#311)
+// ---------------------------------------------------------------------------
+
+fn sign_usage_for_seed(
+    env: &Env,
+    seed: &[u8; 32],
+    lease_id: u64,
+    service_id: u64,
+    verified_calls: u32,
+    valid_until: u64,
+) -> AttestorSignature {
+    let msg = usage_attestation_message(env, lease_id, service_id, verified_calls, valid_until);
+    let len = msg.len() as usize;
+    let mut buf = [0u8; 128];
+    msg.copy_into_slice(&mut buf[..len]);
+    let (pk, sig) = test_ed25519::sign(seed, &buf[..len]);
+    AttestorSignature {
+        signer: BytesN::from_array(env, &pk),
+        signature: BytesN::from_array(env, &sig),
+    }
+}
+
+/// Return four test seeds sorted by their resulting Ed25519 public key bytes,
+/// so tests can construct canonical ascending and intentionally out-of-order
+/// signature vectors deterministically.
+fn sorted_test_seeds() -> [[u8; 32]; 4] {
+    let mut pairs: [([u8; 32], [u8; 32]); 4] = [
+        ([1u8; 32], test_ed25519::pubkey_from_seed(&[1u8; 32])),
+        ([2u8; 32], test_ed25519::pubkey_from_seed(&[2u8; 32])),
+        ([3u8; 32], test_ed25519::pubkey_from_seed(&[3u8; 32])),
+        ([4u8; 32], test_ed25519::pubkey_from_seed(&[4u8; 32])),
+    ];
+    pairs.sort_by_key(|a| a.1);
+    [pairs[0].0, pairs[1].0, pairs[2].0, pairs[3].0]
+}
+
+fn attestor_set_from_seeds(env: &Env, seeds: &[[u8; 32]], threshold: u32) -> AttestorSet {
+    let mut attestors = Vec::new(env);
+    for seed in seeds {
+        let pk = test_ed25519::pubkey_from_seed(seed);
+        attestors.push_back(BytesN::from_array(env, &pk));
+    }
+    AttestorSet {
+        attestors,
+        threshold,
+    }
+}
+
+#[test]
+fn test_threshold_attestors_config_validation_and_views() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let seeds = sorted_test_seeds();
+
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), None);
+    assert_eq!(ctx.registry.get_service_attestors(&service_id), None);
+
+    // Non-owner cannot configure threshold attestors.
+    let outsider = Address::generate(&env);
+    let valid_cfg = attestor_set_from_seeds(&env, &seeds[..3], 2);
+    assert_eq!(
+        ctx.registry
+            .try_set_service_attestors(&outsider, &service_id, &Some(valid_cfg.clone())),
+        Err(Ok(Error::Unauthorized))
+    );
+
+    // Empty set, threshold 0, threshold > len, duplicate key, and > MAX are rejected.
+    assert_eq!(
+        ctx.registry.try_set_service_attestors(
+            &ctx.provider,
+            &service_id,
+            &Some(AttestorSet {
+                attestors: Vec::new(&env),
+                threshold: 1,
+            }),
+        ),
+        Err(Ok(Error::InvalidAttestorConfig))
+    );
+    assert_eq!(
+        ctx.registry.try_set_service_attestors(
+            &ctx.provider,
+            &service_id,
+            &Some(attestor_set_from_seeds(&env, &seeds[..3], 0)),
+        ),
+        Err(Ok(Error::InvalidAttestorConfig))
+    );
+    assert_eq!(
+        ctx.registry.try_set_service_attestors(
+            &ctx.provider,
+            &service_id,
+            &Some(attestor_set_from_seeds(&env, &seeds[..3], 4)),
+        ),
+        Err(Ok(Error::InvalidAttestorConfig))
+    );
+    let dup_cfg = attestor_set_from_seeds(&env, &[seeds[0], seeds[1], seeds[0]], 2);
+    assert_eq!(
+        ctx.registry
+            .try_set_service_attestors(&ctx.provider, &service_id, &Some(dup_cfg)),
+        Err(Ok(Error::InvalidAttestorConfig))
+    );
+
+    let mut oversized = Vec::new(&env);
+    for i in 0..=MAX_ATTESTOR_SET_SIZE {
+        let mut s = [0u8; 32];
+        s[0] = (i + 10) as u8;
+        oversized.push_back(BytesN::from_array(
+            &env,
+            &test_ed25519::pubkey_from_seed(&s),
+        ));
+    }
+    assert_eq!(
+        ctx.registry.try_set_service_attestors(
+            &ctx.provider,
+            &service_id,
+            &Some(AttestorSet {
+                attestors: oversized,
+                threshold: 1,
+            }),
+        ),
+        Err(Ok(Error::InvalidAttestorConfig))
+    );
+
+    // Valid 2-of-3 config emits event and is readable via pure view.
+    ctx.registry
+        .set_service_attestors(&ctx.provider, &service_id, &Some(valid_cfg.clone()));
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &ServiceAttestorsSet {
+            service_id,
+            schema_version: EVENT_SCHEMA_VERSION,
+            provider: ctx.provider.clone(),
+            config: Some(valid_cfg.clone()),
+        },
+    );
+    assert_eq!(
+        ctx.registry.get_service_attestors(&service_id),
+        Some(valid_cfg)
+    );
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), None);
+}
+
+#[test]
+fn test_threshold_attestation_happy_path_m_of_n_and_k_gt_m() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let seeds = sorted_test_seeds();
+
+    // Configure 2-of-3 threshold attestors.
+    let cfg = attestor_set_from_seeds(&env, &seeds[..3], 2);
+    ctx.registry
+        .set_service_attestors(&ctx.provider, &service_id, &Some(cfg));
+
+    let lease_1 = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let lease_2 = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+
+    // Expire both leases.
+    env.ledger().set_timestamp(1_000 + 3_600);
+    let valid_until = 1_000 + 4_000;
+
+    // Lease 1: exactly M = 2 distinct valid signatures (seeds[0], seeds[2]).
+    let mut sigs_1 = Vec::new(&env);
+    sigs_1.push_back(sign_usage_for_seed(
+        &env,
+        &seeds[0],
+        lease_1,
+        service_id,
+        6,
+        valid_until,
+    ));
+    sigs_1.push_back(sign_usage_for_seed(
+        &env,
+        &seeds[2],
+        lease_1,
+        service_id,
+        6,
+        valid_until,
+    ));
+    ctx.registry.settle_lease_threshold_attested(
+        &ctx.provider,
+        &lease_1,
+        &6,
+        &ThresholdUsageAttestation {
+            lease_id: lease_1,
+            service_id,
+            verified_calls: 6,
+            valid_until,
+            signatures: sigs_1,
+        },
+    );
+    finalize_after_challenge_window(&env, &ctx, &lease_1);
+    assert_eq!(ctx.token.balance(&ctx.provider), 6 * RATE);
+
+    // Lease 2: K = 3 > M = 2 valid signatures also succeeds.
+    let valid_until_2 = env.ledger().timestamp() + 500;
+    let mut sigs_2 = Vec::new(&env);
+    for s in &seeds[..3] {
+        sigs_2.push_back(sign_usage_for_seed(
+            &env,
+            s,
+            lease_2,
+            service_id,
+            4,
+            valid_until_2,
+        ));
+    }
+    ctx.registry.settle_lease_threshold_attested(
+        &ctx.provider,
+        &lease_2,
+        &4,
+        &ThresholdUsageAttestation {
+            lease_id: lease_2,
+            service_id,
+            verified_calls: 4,
+            valid_until: valid_until_2,
+            signatures: sigs_2,
+        },
+    );
+    finalize_after_challenge_window(&env, &ctx, &lease_2);
+    assert_eq!(ctx.token.balance(&ctx.provider), 10 * RATE);
+}
+
+#[test]
+fn test_threshold_attestation_rejects_duplicate_unknown_insufficient_and_unsorted() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let seeds = sorted_test_seeds();
+
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(1_000 + 3_600);
+    let valid_until = 1_000 + 4_000;
+
+    // Before threshold configuration, threshold settlement is rejected with AttestorNotConfigured.
+    assert_eq!(
+        ctx.registry.try_settle_lease_threshold_attested(
+            &ctx.provider,
+            &lease_id,
+            &5,
+            &ThresholdUsageAttestation {
+                lease_id,
+                service_id,
+                verified_calls: 5,
+                valid_until,
+                signatures: Vec::new(&env),
+            },
+        ),
+        Err(Ok(Error::AttestorNotConfigured))
+    );
+
+    // Configure 2-of-3 from seeds[0..3]; seeds[3] is unknown.
+    let cfg = attestor_set_from_seeds(&env, &seeds[..3], 2);
+    ctx.registry
+        .set_service_attestors(&ctx.provider, &service_id, &Some(cfg));
+
+    let sig0 = sign_usage_for_seed(&env, &seeds[0], lease_id, service_id, 5, valid_until);
+    let sig1 = sign_usage_for_seed(&env, &seeds[1], lease_id, service_id, 5, valid_until);
+    let sig_unknown = sign_usage_for_seed(&env, &seeds[3], lease_id, service_id, 5, valid_until);
+
+    // Plain settle_lease and single-key settle_lease_attested are blocked.
+    assert_eq!(
+        ctx.registry.try_settle_lease(&ctx.provider, &lease_id, &5),
+        Err(Ok(Error::AttestationRequired))
+    );
+    assert_eq!(
+        ctx.registry.try_settle_lease_attested(
+            &ctx.provider,
+            &lease_id,
+            &5,
+            &UsageAttestation {
+                lease_id,
+                service_id,
+                verified_calls: 5,
+                valid_until,
+                signature: sig0.signature.clone(),
+            },
+        ),
+        Err(Ok(Error::AttestationRequired))
+    );
+
+    // Insufficient count: 1 signature when threshold is 2.
+    let mut one_sig = Vec::new(&env);
+    one_sig.push_back(sig0.clone());
+    assert_eq!(
+        ctx.registry.try_settle_lease_threshold_attested(
+            &ctx.provider,
+            &lease_id,
+            &5,
+            &ThresholdUsageAttestation {
+                lease_id,
+                service_id,
+                verified_calls: 5,
+                valid_until,
+                signatures: one_sig,
+            },
+        ),
+        Err(Ok(Error::InsufficientAttestations))
+    );
+
+    // Duplicate signer: adjacent [sig0, sig0].
+    let mut dup_adj = Vec::new(&env);
+    dup_adj.push_back(sig0.clone());
+    dup_adj.push_back(sig0.clone());
+    assert_eq!(
+        ctx.registry.try_settle_lease_threshold_attested(
+            &ctx.provider,
+            &lease_id,
+            &5,
+            &ThresholdUsageAttestation {
+                lease_id,
+                service_id,
+                verified_calls: 5,
+                valid_until,
+                signatures: dup_adj,
+            },
+        ),
+        Err(Ok(Error::DuplicateAttestorSignature))
+    );
+
+    // Duplicate signer: non-adjacent [sig0, sig1, sig0].
+    let mut dup_non_adj = Vec::new(&env);
+    dup_non_adj.push_back(sig0.clone());
+    dup_non_adj.push_back(sig1.clone());
+    dup_non_adj.push_back(sig0.clone());
+    assert_eq!(
+        ctx.registry.try_settle_lease_threshold_attested(
+            &ctx.provider,
+            &lease_id,
+            &5,
+            &ThresholdUsageAttestation {
+                lease_id,
+                service_id,
+                verified_calls: 5,
+                valid_until,
+                signatures: dup_non_adj,
+            },
+        ),
+        Err(Ok(Error::DuplicateAttestorSignature))
+    );
+
+    // Unknown signer key: [sig0, sig_unknown].
+    let mut with_unknown = Vec::new(&env);
+    with_unknown.push_back(sig0.clone());
+    with_unknown.push_back(sig_unknown);
+    assert_eq!(
+        ctx.registry.try_settle_lease_threshold_attested(
+            &ctx.provider,
+            &lease_id,
+            &5,
+            &ThresholdUsageAttestation {
+                lease_id,
+                service_id,
+                verified_calls: 5,
+                valid_until,
+                signatures: with_unknown,
+            },
+        ),
+        Err(Ok(Error::UnknownAttestor))
+    );
+
+    // Out-of-order signers: [sig1, sig0].
+    let mut unsorted = Vec::new(&env);
+    unsorted.push_back(sig1.clone());
+    unsorted.push_back(sig0.clone());
+    assert_eq!(
+        ctx.registry.try_settle_lease_threshold_attested(
+            &ctx.provider,
+            &lease_id,
+            &5,
+            &ThresholdUsageAttestation {
+                lease_id,
+                service_id,
+                verified_calls: 5,
+                valid_until,
+                signatures: unsorted,
+            },
+        ),
+        Err(Ok(Error::InvalidAttestorOrder))
+    );
+
+    // Stale valid_until and mismatched verified_calls / lease_id.
+    let mut valid_sigs = Vec::new(&env);
+    valid_sigs.push_back(sig0);
+    valid_sigs.push_back(sig1);
+    assert_eq!(
+        ctx.registry.try_settle_lease_threshold_attested(
+            &ctx.provider,
+            &lease_id,
+            &5,
+            &ThresholdUsageAttestation {
+                lease_id,
+                service_id,
+                verified_calls: 5,
+                valid_until: env.ledger().timestamp() - 1,
+                signatures: valid_sigs.clone(),
+            },
+        ),
+        Err(Ok(Error::AttestationStale))
+    );
+    assert_eq!(
+        ctx.registry.try_settle_lease_threshold_attested(
+            &ctx.provider,
+            &lease_id,
+            &6,
+            &ThresholdUsageAttestation {
+                lease_id,
+                service_id,
+                verified_calls: 5,
+                valid_until,
+                signatures: valid_sigs.clone(),
+            },
+        ),
+        Err(Ok(Error::AttestationMismatch))
+    );
+    assert_eq!(
+        ctx.registry.try_settle_lease_threshold_attested(
+            &ctx.provider,
+            &lease_id,
+            &5,
+            &ThresholdUsageAttestation {
+                lease_id: lease_id + 1,
+                service_id,
+                verified_calls: 5,
+                valid_until,
+                signatures: valid_sigs,
+            },
+        ),
+        Err(Ok(Error::AttestationMismatch))
+    );
+}
+
+#[test]
+#[should_panic]
+fn test_threshold_attestation_forged_signature_aborts() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let seeds = sorted_test_seeds();
+
+    let cfg = attestor_set_from_seeds(&env, &seeds[..3], 2);
+    ctx.registry
+        .set_service_attestors(&ctx.provider, &service_id, &Some(cfg));
+
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(1_000 + 3_600);
+    let valid_until = 1_000 + 4_000;
+
+    let sig0 = sign_usage_for_seed(&env, &seeds[0], lease_id, service_id, 5, valid_until);
+    let sig1 = sign_usage_for_seed(&env, &seeds[1], lease_id, service_id, 5, valid_until);
+    let mut forged_bytes = sig1.signature.to_array();
+    forged_bytes[0] ^= 0x01;
+
+    let mut sigs = Vec::new(&env);
+    sigs.push_back(sig0);
+    sigs.push_back(AttestorSignature {
+        signer: sig1.signer,
+        signature: BytesN::from_array(&env, &forged_bytes),
+    });
+
+    ctx.registry.settle_lease_threshold_attested(
+        &ctx.provider,
+        &lease_id,
+        &5,
+        &ThresholdUsageAttestation {
+            lease_id,
+            service_id,
+            verified_calls: 5,
+            valid_until,
+            signatures: sigs,
+        },
+    );
+}
+
+#[test]
+fn test_threshold_attestation_rotation_affects_unsettled_leases() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let seeds = sorted_test_seeds();
+
+    // Create two leases under {0, 1, 2} with threshold 2.
+    let initial_cfg = attestor_set_from_seeds(&env, &seeds[..3], 2);
+    ctx.registry
+        .set_service_attestors(&ctx.provider, &service_id, &Some(initial_cfg));
+    let lease_1 = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let lease_2 = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+
+    // Rotate set to {1, 2, 3} with threshold 2 while leases are unsettled.
+    let rotated_cfg = attestor_set_from_seeds(&env, &seeds[1..4], 2);
+    ctx.registry
+        .set_service_attestors(&ctx.provider, &service_id, &Some(rotated_cfg));
+
+    env.ledger().set_timestamp(1_000 + 3_600);
+    let valid_until = 1_000 + 4_000;
+
+    // Signature from rotated-out key seeds[0] fails with UnknownAttestor.
+    let mut old_sigs = Vec::new(&env);
+    old_sigs.push_back(sign_usage_for_seed(
+        &env,
+        &seeds[0],
+        lease_1,
+        service_id,
+        7,
+        valid_until,
+    ));
+    old_sigs.push_back(sign_usage_for_seed(
+        &env,
+        &seeds[1],
+        lease_1,
+        service_id,
+        7,
+        valid_until,
+    ));
+    assert_eq!(
+        ctx.registry.try_settle_lease_threshold_attested(
+            &ctx.provider,
+            &lease_1,
+            &7,
+            &ThresholdUsageAttestation {
+                lease_id: lease_1,
+                service_id,
+                verified_calls: 7,
+                valid_until,
+                signatures: old_sigs,
+            },
+        ),
+        Err(Ok(Error::UnknownAttestor))
+    );
+
+    // Signatures from rotated set (seeds[1], seeds[3]) settle the unsettled lease.
+    let mut rotated_sigs = Vec::new(&env);
+    rotated_sigs.push_back(sign_usage_for_seed(
+        &env,
+        &seeds[1],
+        lease_1,
+        service_id,
+        7,
+        valid_until,
+    ));
+    rotated_sigs.push_back(sign_usage_for_seed(
+        &env,
+        &seeds[3],
+        lease_1,
+        service_id,
+        7,
+        valid_until,
+    ));
+    ctx.registry.settle_lease_threshold_attested(
+        &ctx.provider,
+        &lease_1,
+        &7,
+        &ThresholdUsageAttestation {
+            lease_id: lease_1,
+            service_id,
+            verified_calls: 7,
+            valid_until,
+            signatures: rotated_sigs,
+        },
+    );
+    finalize_after_challenge_window(&env, &ctx, &lease_1);
+    assert_eq!(ctx.token.balance(&ctx.provider), 7 * RATE);
+
+    // Consumer can always revoke expired unsettled lease regardless of threshold config.
+    env.ledger().set_timestamp(1_000 + 3_600 + GRACE + 1);
+    let consumer_before = ctx.token.balance(&ctx.consumer);
+    ctx.registry.revoke_expired_lease(&ctx.consumer, &lease_2);
+    assert_eq!(
+        ctx.token.balance(&ctx.consumer),
+        consumer_before + 10 * RATE
+    );
+
+    // Clearing threshold config restores plain settle_lease for unsettled leases.
+    let lease_3 = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &5, &600);
+    ctx.registry
+        .set_service_attestors(&ctx.provider, &service_id, &None);
+    assert_eq!(ctx.registry.get_service_attestors(&service_id), None);
+    env.ledger().set_timestamp(env.ledger().timestamp() + 600);
+    ctx.registry.settle_lease(&ctx.provider, &lease_3, &5);
+    finalize_after_challenge_window(&env, &ctx, &lease_3);
+    assert_eq!(ctx.token.balance(&ctx.provider), 12 * RATE);
+}
+
+#[test]
+fn test_single_attestor_mode_remains_compatible_and_switches_cleanly() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let seeds = sorted_test_seeds();
+
+    let single_pk = BytesN::from_array(&env, &test_ed25519::pubkey_from_seed(&seeds[0]));
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &Some(single_pk.clone()));
+    assert_eq!(
+        ctx.registry.get_service_attestor(&service_id),
+        Some(single_pk)
+    );
+
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(1_000 + 3_600);
+    let valid_until = 1_000 + 4_000;
+
+    // Single-attestor mode still settles via settle_lease_attested.
+    let sig = sign_usage_for_seed(&env, &seeds[0], lease_id, service_id, 8, valid_until);
+    ctx.registry.settle_lease_attested(
+        &ctx.provider,
+        &lease_id,
+        &8,
+        &UsageAttestation {
+            lease_id,
+            service_id,
+            verified_calls: 8,
+            valid_until,
+            signature: sig.signature,
+        },
+    );
+    finalize_after_challenge_window(&env, &ctx, &lease_id);
+    assert_eq!(ctx.token.balance(&ctx.provider), 8 * RATE);
+
+    // Switching single -> threshold clears single; switching threshold -> single clears threshold.
+    let cfg = attestor_set_from_seeds(&env, &seeds[..2], 2);
+    ctx.registry
+        .set_service_attestors(&ctx.provider, &service_id, &Some(cfg.clone()));
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), None);
+    assert_eq!(ctx.registry.get_service_attestors(&service_id), Some(cfg));
+
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &None);
+    assert_eq!(ctx.registry.get_service_attestor(&service_id), None);
+    assert_eq!(ctx.registry.get_service_attestors(&service_id), None);
 }
 
 // ---------------------------------------------------------------------------
