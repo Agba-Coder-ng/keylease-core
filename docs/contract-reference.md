@@ -1074,6 +1074,35 @@ configured attestor.
 - **Notes:** an invalid Ed25519 signature aborts inside the Soroban host crypto
   primitive before any state writes or token transfers.
 
+#### Signed message format
+
+The attestor signs the raw bytes returned by `usage_attestation_message`; do not
+hash the message first. The versioned domain is the ASCII byte string
+`keylease/usage-attestation/v1`, followed immediately by these unsigned
+big-endian fields:
+
+| Field | Width | Validity |
+| --- | ---: | --- |
+| `lease_id` | 8 bytes (`u64`) | Must identify the lease being settled. |
+| `service_id` | 8 bytes (`u64`) | Must match the service stored on that lease. |
+| `verified_calls` | 4 bytes (`u32`) | Must match the settlement argument and not exceed allocated calls. |
+| `valid_until` | 8 bytes (`u64`) | Ledger timestamp in seconds; must be at least the current ledger timestamp. |
+
+For the fixed vector `(lease_id=1, service_id=0x0102030405060708,
+verified_calls=0x0a0b0c0d, valid_until=0x1112131415161718)`, the complete
+57-byte message is:
+
+```text
+6b65796c656173652f75736167652d6174746573746174696f6e2f7631
+0000000000000001
+0102030405060708
+0a0b0c0d
+1112131415161718
+```
+
+The contract test `test_usage_attestation_message_matches_documented_canonical_vector`
+pins this byte sequence. See the [worked signing and submission example](integration.md#build-sign-and-submit-an-attested-settlement).
+
 ### `finalize_settlement`
 
 ```rust

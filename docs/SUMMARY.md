@@ -24,6 +24,7 @@
 - [Developer guide](developer-guide.md)
 - [Deployment](deployment.md)
 - [Mainnet runbook](mainnet-runbook.md)
+- [Emergency pause and resume runbook](incident-response.md)
 - [Troubleshooting](troubleshooting.md)
 - [Protocol FAQ](faq.md)
 
