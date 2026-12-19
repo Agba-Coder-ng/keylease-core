@@ -119,12 +119,14 @@ keylease-core/
 | `set_service_active(provider, service_id, is_active)` | `provider` | Pause/resume new leases. Emits `service_status_changed`. |
 | `update_service(provider, service_id, rate_per_call, endpoint_hash)` | `provider` (owner) | Update a service's rate and endpoint commitment in place. Rejects non-positive rates and rates above `MAX_RATE_PER_CALL`. Existing leases settle at their original rate. Emits `service_rate_updated`. |
 | `set_service_attestor(provider, service_id, attestor)` | `provider` (owner) | Require, rotate or clear the ed25519 attestor key for settlement. Emits `service_attestor_set`. |
+| `set_service_attestors(provider, service_id, config)` | `provider` | Configure, rotate, or clear an M-of-N threshold `AttestorSet`. Emits `service_attestors_set`. |
 | `create_lease(consumer, service_id, requested_calls, duration_secs) -> u64` | `consumer` | Lock `rate × calls` and mint a lease. Emits `lease_created`. |
 | `create_lease_for(delegate, consumer, service_id, requested_calls, duration_secs) -> u64` | `delegate` + `consumer` | Mint a lease for `consumer`, submitted and co-signed by `delegate`. Emits `lease_created`. |
 | `transfer_lease(consumer, lease_id, new_consumer)` | `consumer` | Assign an unsettled lease, moving access and the refund path. Emits `lease_transferred`. |
 | `quote_lease(service_id, requested_calls, duration_secs) -> LeaseQuote` | — | Read-only deposit and expiry `create_lease` would produce, with the same validation. |
 | `settle_lease(provider, lease_id, verified_calls)` | `provider` | Propose the split: gross earned minus the locked protocol fee to the provider, the rest of the deposit back to the consumer. Opens the 24h challenge window. Emits `lease_settlement_proposed`. |
 | `settle_lease_attested(provider, lease_id, verified_calls, attestation)` | `provider` | Propose a settlement using a signed usage attestation from the service's attestor. Emits `lease_settlement_proposed`. |
+| `settle_lease_threshold_attested(provider, lease_id, verified_calls, attestation)` | `provider` | Propose a settlement for a threshold-attested service using at least `M` distinct valid Ed25519 signatures. |
 | `finalize_settlement(lease_id)` | anyone | Release the proposed split once the challenge window closes. Emits `lease_settled`. |
 | `challenge_settlement(consumer, lease_id, evidence_hash)` / `cancel_challenge(consumer, lease_id)` | `consumer` | Dispute or withdraw a dispute of the reported call count. |
 | `resolve_challenge(admin, lease_id, upheld)` | `admin` | Uphold (full consumer refund) or reject the challenge. |
@@ -133,7 +135,7 @@ keylease-core/
 | `revoke_expired_lease(consumer, lease_id)` | `consumer` | Reclaim the full deposit 24h after expiry. Emits `lease_revoked`. |
 | `bump_service(service_id)` | — | Extend a service entry's TTL to its standard horizon. Permissionless; the caller pays the rent. |
 | `bump_lease(lease_id)` | — | Extend a live lease entry using the lease TTL policy. Permissionless; rejects a settled lease. |
-| `get_admin()`, `get_pending_admin()`, `get_token()`, `get_protocol_fee()`, `get_pending_upgrade()`, `get_service(id)`, `get_lease(id)`, `get_settlement(id)`, `is_paused()`, `version()` | — | Read-only views. Never extend a TTL. |
+| `get_admin()`, `get_pending_admin()`, `get_token()`, `get_protocol_fee()`, `get_pending_upgrade()`, `get_service(id)`, `get_service_attestor(id)`, `get_service_attestors(id)`, `get_lease(id)`, `get_settlement(id)`, `is_paused()`, `version()` | — | Read-only views. Never extend a TTL. |
 | `services_for_provider(provider, after, limit) -> ProviderServicePage` | — | One bounded page of a provider's service ids; page with `next` until `done`. Never extends a TTL. |
 | `lease_status(id)`, `remaining_calls(id)`, `locked_balance(id)` | — | Derived lifecycle queries. Never extend a TTL. |
 | `service_stats(service_id)` | — | Cumulative settled leases, calls and payout for one service. Never extend a TTL. |
@@ -161,7 +163,9 @@ consumer of the stream should branch on it.
 | `service_status_changed` | `service_id` | `schema_version`, `provider`, `is_active` |
 | `service_rate_updated` | `service_id` | `schema_version`, `provider`, `rate_per_call`, `endpoint_hash` |
 | `service_attestor_set` | `service_id` | `schema_version`, `provider`, `attestor` |
+| `service_attestors_set` | `service_id` | `schema_version`, `provider`, `config` |
 | `lease_created` | `lease_id` | `schema_version`, `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit`, `rate_per_call` |
+| `lease_delegated` | `lease_id` | `schema_version`, `delegate`, `consumer` |
 | `lease_transferred` | `lease_id` | `schema_version`, `from`, `to` |
 | `lease_settlement_proposed` | `lease_id` | `schema_version`, `provider`, `verified_calls`, `payout`, `refund`, `challengeable_until` |
 | `lease_challenged` | `lease_id` | `schema_version`, `consumer`, `evidence_hash` |

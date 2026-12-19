@@ -431,6 +431,45 @@
   },
   {
     "function_v0": {
+      "doc": "Configure, rotate, or clear an M-of-N threshold attestor set for a service.\\nOnly the owning provider may call this.\\n\\nWhen `Some(config)` is set, settling any unsettled lease of this service\\nrequires at least `config.threshold` distinct valid Ed25519 signatures\\nfrom keys in `config.attestors` via\\n[`KeyLeaseRegistry::settle_lease_threshold_attested`]. Both plain\\n[`KeyLeaseRegistry::settle_lease`] and single-key\\n[`KeyLeaseRegistry::settle_lease_attested`] fail with\\n`AttestationRequired`.\\n\\nRotating or clearing the set takes effect immediately for every unsettled\\nlease of the service. Passing `None` clears the threshold requirement.",
+      "name": "set_service_attestors",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "provider",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "service_id",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "config",
+          "type_": {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "AttestorSet"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
       "doc": "Lock a deposit and mint a time-bound lease.\\n\\nTransfers exactly `rate_per_call * requested_calls` of the escrow token\\nfrom `consumer` into the registry, and records a lease that expires at\\n`ledger.timestamp() + duration_secs`. Tokens with non-exact transfer\\nsemantics are rejected. Requires `consumer` auth.\\n\\n`duration_secs` must be in `1..=MAX_LEASE_DURATION_SECS`. The upper bound\\nis a Soroban storage constraint: the lease's persistent entry is extended\\nfor the whole term plus the grace window, so a longer lease could be\\nevicted while escrow is still locked.\\n\\nThe resulting `rate_per_call * requested_calls` deposit must not exceed\\n`MAX_LEASE_DEPOSIT`; the bound is checked before the escrow token is\\ncalled, so an over-large lease moves nothing.\\n\\nReturns the new `lease_id`.",
       "name": "create_lease",
       "inputs": [
@@ -703,6 +742,46 @@
           "type_": {
             "udt": {
               "name": "UsageAttestation"
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Settle a lease using an M-of-N threshold usage attestation. Requires\\nprovider auth.\\n\\nRequires at least `threshold` distinct valid Ed25519 signatures over\\n[`usage_attestation_message`] from keys in the service's registered\\n[`AttestorSet`], supplied in strictly ascending lexicographical order by\\n`signer`. Rejects insufficient counts (`InsufficientAttestations`),\\nduplicate signers (`DuplicateAttestorSignature`), keys outside the set\\n(`UnknownAttestor`), and out-of-order signers (`InvalidAttestorOrder`).",
+      "name": "settle_lease_threshold_attested",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "provider",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "verified_calls",
+          "type_": "u32"
+        },
+        {
+          "doc": "",
+          "name": "attestation",
+          "type_": {
+            "udt": {
+              "name": "ThresholdUsageAttestation"
             }
           }
         }
@@ -1060,6 +1139,54 @@
               }
             },
             "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Fetch the single-key settlement attestor configured for `service_id`,\\nif any. Pure read: extends no TTL.",
+      "name": "get_service_attestor",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "service_id",
+          "type_": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "option": {
+            "value_type": {
+              "bytes_n": {
+                "n": 32
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Fetch the M-of-N threshold attestor configuration for `service_id`, if\\nany. Pure read: extends no TTL.",
+      "name": "get_service_attestors",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "service_id",
+          "type_": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "option": {
+            "value_type": {
+              "udt": {
+                "name": "AttestorSet"
+              }
+            }
           }
         }
       ]
@@ -1610,6 +1737,51 @@
               "value_type": {
                 "bytes_n": {
                   "n": 32
+                }
+              }
+            }
+          },
+          "location": "data"
+        }
+      ],
+      "data_format": "map"
+    }
+  },
+  {
+    "event_v0": {
+      "doc": "Emitted when a provider configures, rotates, or clears an M-of-N threshold\\nattestor set for a service.",
+      "lib": "",
+      "name": "ServiceAttestorsSet",
+      "prefix_topics": [
+        "service_attestors_set"
+      ],
+      "params": [
+        {
+          "doc": "Service whose threshold attestation policy changed.",
+          "name": "service_id",
+          "type_": "u64",
+          "location": "topic_list"
+        },
+        {
+          "doc": "Payload schema version; see the module docs.",
+          "name": "schema_version",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Provider that owns the service.",
+          "name": "provider",
+          "type_": "address",
+          "location": "data"
+        },
+        {
+          "doc": "The M-of-N threshold attestor set now active, or `None` when cleared.",
+          "name": "config",
+          "type_": {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "AttestorSet"
                 }
               }
             }
@@ -2522,6 +2694,31 @@
           "doc": "The registry itself cannot receive protocol fees.",
           "name": "InvalidFeeRecipient",
           "value": 48
+        },
+        {
+          "doc": "Invalid threshold attestor configuration (empty set, exceeds\\n`MAX_ATTESTOR_SET_SIZE`, `threshold == 0` or `> attestors.len()`, or\\nduplicate key in set).",
+          "name": "InvalidAttestorConfig",
+          "value": 49
+        },
+        {
+          "doc": "Fewer than `threshold` signatures were supplied for threshold attestation.",
+          "name": "InsufficientAttestations",
+          "value": 50
+        },
+        {
+          "doc": "More than one signature from the same attestor key was supplied.",
+          "name": "DuplicateAttestorSignature",
+          "value": 51
+        },
+        {
+          "doc": "A signature's signer public key is not in the service's attestor set.",
+          "name": "UnknownAttestor",
+          "value": 52
+        },
+        {
+          "doc": "Signatures are not in strictly ascending lexicographical order by signer.",
+          "name": "InvalidAttestorOrder",
+          "value": 53
         }
       ]
     }

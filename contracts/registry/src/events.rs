@@ -48,6 +48,8 @@
 
 use soroban_sdk::{contractevent, Address, BytesN};
 
+use crate::types::AttestorSet;
+
 /// Payload schema version stamped into every event this contract publishes.
 ///
 /// One name for tests, indexers and the contract metadata to agree on, so a
@@ -158,6 +160,22 @@ pub struct ServiceAttestorSet {
     pub provider: Address,
     /// The attestor key now required for settlement, or `None` when disabled.
     pub attestor: Option<BytesN<32>>,
+}
+
+/// Emitted when a provider configures, rotates, or clears an M-of-N threshold
+/// attestor set for a service.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceAttestorsSet {
+    /// Service whose threshold attestation policy changed.
+    #[topic]
+    pub service_id: u64,
+    /// Payload schema version; see the module docs.
+    pub schema_version: u32,
+    /// Provider that owns the service.
+    pub provider: Address,
+    /// The M-of-N threshold attestor set now active, or `None` when cleared.
+    pub config: Option<AttestorSet>,
 }
 
 /// Emitted when a consumer escrows a deposit and a lease is minted.
