@@ -448,9 +448,9 @@ afternoon of redeploying.
 cargo test --all
 ```
 
-The 72 tests in `contracts/registry/src/test.rs` cover:
-The 133 tests in `contracts/registry/src/test.rs` cover:
-The 171 tests in `contracts/registry/src/test.rs` cover:
+Run `cargo test --all` to execute the current contract test suite. The command
+reports the live test count; update this coverage summary without copying a
+revision-specific total when adding or removing tests.
 
 - service registration and ID monotonicity,
 - the happy path (lock → full-usage settle before expiry → finalize),

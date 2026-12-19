@@ -27,10 +27,10 @@ use crate::storage::{
 use crate::test_wasm::UPGRADE_TEST_WASM;
 use crate::types::{Service, ServiceStats, UsageAttestation};
 use crate::{
-    Error, KeyLeaseRegistry, KeyLeaseRegistryClient, Lease, LeaseStatus,
-    PendingAdminTransfer, SettlementState, ADMIN_TRANSFER_WINDOW_SECS,
-    CHALLENGE_WINDOW_SECS, MAX_LEASE_DEPOSIT, MAX_LEASE_DURATION_SECS,
-    MAX_PAGE_SIZE, MAX_PROTOCOL_FEE_BPS, MAX_RATE_PER_CALL, SCHEMA_VERSION, UPGRADE_DELAY_SECS,
+    Error, KeyLeaseRegistry, KeyLeaseRegistryClient, Lease, LeaseStatus, PendingAdminTransfer,
+    SettlementState, ADMIN_TRANSFER_WINDOW_SECS, CHALLENGE_WINDOW_SECS, MAX_LEASE_DEPOSIT,
+    MAX_LEASE_DURATION_SECS, MAX_PAGE_SIZE, MAX_PROTOCOL_FEE_BPS, MAX_RATE_PER_CALL,
+    SCHEMA_VERSION, UPGRADE_DELAY_SECS,
 };
 
 /// Per-call rate used across the tests.
@@ -5101,6 +5101,49 @@ fn test_admin_can_reject_challenge() {
 }
 
 #[test]
+fn test_admin_can_resolve_challenge_after_window_closes() {
+    for upheld in [true, false] {
+        let env = Env::default();
+        let ctx = setup(&env);
+        let lease_id = lease_with_proposed_settlement(&env, &ctx);
+        let settlement = ctx.registry.get_settlement(&lease_id);
+
+        env.ledger().set_timestamp(4_601 + 100);
+        ctx.registry
+            .challenge_settlement(&ctx.consumer, &lease_id, &evidence_hash(&env));
+        env.ledger()
+            .set_timestamp(settlement.challengeable_until + 1);
+
+        // A keeper cannot release a challenged split after the deadline.
+        assert_eq!(
+            ctx.registry.try_finalize_settlement(&lease_id),
+            Err(Ok(Error::SettlementChallenged))
+        );
+        assert!(env.events().all().events().is_empty());
+        assert_eq!(ctx.token.balance(&ctx.registry_id()), RATE * 10);
+        assert_eq!(ctx.token.balance(&ctx.provider), 0);
+        assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - RATE * 10);
+
+        ctx.registry
+            .resolve_challenge(&ctx.admin, &lease_id, &upheld);
+        assert_eq!(
+            ctx.registry.get_settlement(&lease_id).state,
+            SettlementState::Finalized
+        );
+        assert_eq!(ctx.registry.locked_balance(&lease_id), 0);
+        assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+
+        if upheld {
+            assert_eq!(ctx.token.balance(&ctx.provider), 0);
+            assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING);
+        } else {
+            assert_eq!(ctx.token.balance(&ctx.provider), RATE * 6);
+            assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - RATE * 6);
+        }
+    }
+}
+
+#[test]
 fn test_resolution_is_admin_only_and_needs_a_challenge() {
     let env = Env::default();
     let ctx = setup(&env);
@@ -5599,6 +5642,44 @@ fn test_transfer_moves_access_and_refund_right() {
     ctx.registry.revoke_expired_lease(&new_consumer, &lease_id);
     assert_eq!(ctx.token.balance(&new_consumer), RATE * 10);
     assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - RATE * 10);
+}
+
+#[test]
+fn test_transfer_clears_pending_early_cancel_request() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let new_consumer = Address::generate(&env);
+
+    ctx.registry.request_early_cancel(&ctx.consumer, &lease_id);
+    ctx.registry
+        .transfer_lease(&ctx.consumer, &lease_id, &new_consumer);
+
+    assert_eq!(ctx.registry.get_lease(&lease_id).consumer, new_consumer);
+    assert_eq!(
+        ctx.registry
+            .try_approve_early_cancel(&ctx.provider, &lease_id, &2),
+        Err(Ok(Error::CancellationNotRequested))
+    );
+    assert!(env.events().all().events().is_empty());
+    assert_eq!(
+        ctx.registry
+            .try_reject_early_cancel(&ctx.provider, &lease_id),
+        Err(Ok(Error::CancellationNotRequested))
+    );
+    assert!(env.events().all().events().is_empty());
+    assert_eq!(ctx.registry.lease_status(&lease_id), LeaseStatus::Active);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), RATE * 10);
+
+    ctx.registry.request_early_cancel(&new_consumer, &lease_id);
+    assert_eq!(
+        ctx.registry
+            .try_request_early_cancel(&ctx.consumer, &lease_id),
+        Err(Ok(Error::Unauthorized))
+    );
 }
 
 #[test]

@@ -113,25 +113,25 @@ Asserted in `contracts/registry/src/test.rs`. The
 [contract reference](contract-reference.md) lists the exact error code for each
 violation.
 
-- `payout + refund == locked_deposit` for every lease.
-- `claimable(provider) + claimable(consumer)` equals the sum of every unsettled
+1. `payout + refund == locked_deposit` for every lease.
+2. `claimable(provider) + claimable(consumer)` equals the sum of every unsettled
   credit and every stroop credited is withdrawable exactly once.
-- `payout + refund == locked_deposit` for every settlement and every approved
+3. `payout + refund == locked_deposit` for every settlement and every approved
   early cancellation.
-- A settled lease never transitions again.
-- `settled` is true on-chain before any balance is credited or value leaves the
+4. A settled lease never transitions again.
+5. `settled` is true on-chain before any balance is credited or value leaves the
   contract.
-- No lease can leave more value than was escrowed.
-- `settled` is true on-chain before any value leaves the contract.
-- A settlement is `Finalized` on-chain before any value leaves the contract.
-- No settlement can release more value than was escrowed.
-- A challenged settlement moves no value until the admin resolves it.
-- Every lease has a consumer path to a full refund, for its entire TTL.
-- `service_stats` advances only on provider settlement, and only by exactly
+6. No lease can leave more value than was escrowed.
+7. `settled` is true on-chain before any value leaves the contract.
+8. A settlement is `Finalized` on-chain before any value leaves the contract.
+9. No settlement can release more value than was escrowed.
+10. A challenged settlement moves no value until the admin resolves it.
+11. Every lease has a consumer path to a full refund, for its entire TTL.
+12. `service_stats` advances only on provider settlement, and only by exactly
   `verified_calls` and the payout the transfers performed.
-- A revoked lease and a settled lease are distinguishable through
+13. A revoked lease and a settled lease are distinguishable through
   `lease_status` alone.
-- Every lease has exactly one consumer, and it owns both access and the refund
+14. Every lease has exactly one consumer, and it owns both access and the refund
   path for its entire TTL; a proposed settlement freezes that ownership.
 
 ## Design decisions: token transfers and protocol fees
@@ -273,16 +273,17 @@ what the authors intended, not as an independent finding.
 
 | What | How much | Where |
 | --- | --- | --- |
-| Contract tests | 63 | `contracts/registry/src/test.rs`, run by `cargo test --all` |
-| Documented guarantees | 10 | [Guarantees](#guarantees) |
-| Invariants asserted in tests | 5 | [Invariants](#invariants) |
+| Contract tests | Run `cargo test --all` for the current total | `contracts/registry/src/test.rs` |
+| Documented guarantees | 19 | [Guarantees](#guarantees), numbered 1–19 |
+| Invariants asserted in tests | 14 | [Invariants](#invariants), numbered 1–14 |
 | Threats modelled | 14 | [Threats considered](#threats-considered) |
 | CI gates | 9 | `Format`, `Clippy`, `Test`, `Build (wasm32v1-none)`, `Secret Scan` (gitleaks), `Spell Check`, `Markdown Lint`, `Dependency Policy` (cargo-deny) and `Malware Scan` (ClamAV) in [`.github/workflows/ci.yml`](https://github.com/KeyLease-Security/keylease-core/blob/main/.github/workflows/ci.yml) |
 
-The counts are as of the revision this page is written against; each one is
-mechanically checkable from the file it names.
+Guarantee and invariant counts match the numbered lists on this page. Run the
+test command to see the current test total instead of maintaining a copied
+number here.
 
-Two of the 63 tests matter more than the rest, because they attack the contract
+Two tests matter more than the rest, because they attack the contract
 instead of exercising it:
 
 - `test_reentrant_token_cannot_settle_a_lease_twice` registers a hostile token
@@ -342,15 +343,17 @@ gate list a mainnet launch would have to clear first is:
    test in `contracts/registry/src/test.rs` that fails without the fix. Per
    [the developer guide](developer-guide.md), each security-sensitive change gets
    an adversarial case, not just a happy path.
-3. **Upgrade trust bounded.** Today a single admin key can swap the Wasm and
-   rewrite the escrow rules. Before mainnet value is in range, that key should be
-   multisig or timelocked, and the timelock itself reviewed (see
-   [Known limitations](#known-limitations)).
+3. **Upgrade trust bounded.** The contract enforces a 24-hour delay between an
+   admin's upgrade proposal and execution; the admin can cancel a proposal, and
+   replacing it restarts the delay. The admin still chooses the replacement Wasm,
+   so a mainnet deployment should use a reviewed multisig and exercise the
+   cancellation procedure (see [Known limitations](#known-limitations)).
 4. **A live operation path.** Someone watching the event stream, a named owner
-   for the deployment, and a written response procedure. There is no
-   protocol-wide pause: `set_service_active(provider, service_id, false)` blocks
-   *new* leases on one service and leaves in-flight leases valid, and `upgrade` is
-   admin-only. That is a throttle, not a kill switch.
+   for the deployment, and a written response procedure. The admin can pause the
+   registry to stop new service registrations, service activation changes and
+   lease creation. The pause leaves in-flight settlements, challenges and
+   revocations available; use the incident-response procedure for pause and
+   resume.
 5. **A staged value ramp.** Deploy, cap total escrow to something you would
    accept losing, run real lease cycles against the cap, and only then raise it.
 6. **A verifiable record.** The mainnet contract id, Wasm hash and version in
@@ -365,39 +368,47 @@ fake XLM; on Mainnet it costs someone's deposit.
 
 These remaining limitations are stated rather than hidden.
 
-- **Upgrade trust.** The admin can replace the contract Wasm. While using a multisig
-  admin prevents a single compromised key from executing an unauthorized upgrade,
-  adding an on-chain timelock to upgrades remains future work.
-- **No provider key rotation.** A service is bound to the address that registered
-  it. Transferring a service is a `wave-medium` issue.
-- **No rate updates.** Changing `rate_per_call` requires registering a new
-  service; in-flight leases keep their original escrow.
-- **Settlement is a single report by default.** The contract trusts the
-  provider's `verified_calls` unless the service opts into signed usage
-  receipts. Even then the signature proves the provider attested to a count, not
-  that an HTTP request was served; consumers remain protected by the fixed
-  allotment and the refund path.
-- **Not audited.** Do not escrow mainnet value you would be unhappy to lose.
-- **Settlement disputes are adjudicated, not proven.** The contract trusts the
-  provider's `verified_calls` unless the consumer challenges it. The challenge is
-  a 32-byte evidence commitment, and the admin decides off chain; the contract
-  cannot verify usage or evidence. Consumers are still protected by the fixed
-  allotment and the refund path.
-- **Resolution depends on the admin.** A challenged settlement stays locked until
-  the admin acts. Settlement entries live for the standard ~30-day persistent TTL,
-  so disputes should be resolved well inside that horizon.
-- **Early cancellation depends on the provider.** A consumer cannot exit early
-  unilaterally; if the provider never approves or rejects, the lease runs to
-  expiry and the normal revoke path applies. There is no penalty scheme yet.
-- **Transfers are final.** `transfer_lease` is a direct assignment: the recipient
-  does not accept, and there is no protocol-level reversal. A mistyped address
-  hands the lease (and its refund right) to an unreachable account.
-- **Settlement is a single report.** The contract trusts the provider's
-  `verified_calls`; it cannot independently observe HTTP usage. Consumers are
-  protected by the fixed allotment and the refund path, not by proof of
-  non-delivery.
-- **Not audited, and nothing on this page substitutes for it.** See
-  [Audit status](#audit-status).
+- **Upgrade authority remains centralized.** [`propose_upgrade`](contract-reference.md#propose_upgrade)
+  queues a Wasm hash that cannot be executed until at least 24 hours later. A
+  replacement proposal restarts
+  that delay, and the admin can cancel a pending proposal. The delay provides an
+  exit window; it does not constrain what authorized replacement code can do.
+- **Service ownership cannot be transferred.** The provider address that
+  registered a service remains its owner. [`transfer_lease`](contract-reference.md#transfer_lease) transfers an
+  individual lease, not the service. A provider can update its service rate and
+  endpoint commitment, and can rotate or remove its usage attestor with
+  `set_service_attestor`; neither operation changes service ownership.
+- **Rate updates affect new leases only.** [`update_service`](contract-reference.md#update_service) changes the rate and
+  endpoint commitment for future leases. Existing leases retain their stored
+  rate and escrow terms.
+- **Pause is an emergency stop with defined scope.** The admin can call
+  [`pause`](contract-reference.md#pause) and
+  [`unpause`](contract-reference.md#unpause). While paused, service registration, service activation changes
+  and new lease creation are blocked. Existing settlements, challenge resolution
+  and expired-lease revocation remain available so users can finish or recover
+  funds.
+- **Attestation proves a signed report, not delivery.** A configured Ed25519
+  attestor can sign the canonical lease, service, call-count and expiry fields.
+  The contract verifies the key and payload, but cannot establish that an HTTP
+  request was actually served. Providers can change or remove the configured
+  attestor with [`set_service_attestor`](contract-reference.md#set_service_attestor);
+  consumers should inspect it before leasing. The provider submits a signed
+  report through [`settle_lease_attested`](contract-reference.md#settle_lease_attested).
+- **Settlement disputes are adjudicated, not proven.** A challenge commits to a
+  32-byte evidence hash; the contract cannot verify the underlying evidence or
+  usage. Only the admin can
+  [`resolve_challenge`](contract-reference.md#resolve_challenge), including after the
+  challenge window closes. A challenged escrow remains locked until resolution,
+  so operators must monitor pending challenges and act before persistent storage
+  expires.
+- **Early cancellation still depends on the provider.** A consumer cannot exit
+  early unilaterally; an unanswered request leaves the lease active until expiry
+  and the normal revoke path. There is no penalty scheme.
+- **Lease transfers are final.** The recipient does not need to accept a
+  transfer, and the protocol has no reversal path. A mistyped address can make
+  the lease and its refund right unreachable.
+- **The contract has not been audited.** Do not escrow mainnet value you would be
+  unhappy to lose.
 
 ## Secret scanning
 
