@@ -937,7 +937,10 @@ balance immediately.
   `CancellationNotRequested`, `InvalidCalls`, `TokenNotSet`, `Overflow`.
 - **Notes:** there is no rounding: the rate is a per-call integer and the refund
   is the exact value of whole unused calls. Approval is allowed after expiry when
-  the request was filed before it. The lease cannot be settled or revoked again.
+  the request was filed before it. After expiry the consumer may still revoke the
+  lease once the 24-hour grace window has elapsed, so whichever path resolves
+  first settles the lease and the other is rejected with `LeaseAlreadySettled`.
+  The lease cannot be settled or revoked again once approved.
 
 ### `create_lease_for`
 
