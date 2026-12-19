@@ -122,4 +122,16 @@ pub enum Error {
     FeeRecipientNotSet = 47,
     /// The registry itself cannot receive protocol fees.
     InvalidFeeRecipient = 48,
+    /// Invalid threshold attestor configuration (empty set, exceeds
+    /// `MAX_ATTESTOR_SET_SIZE`, `threshold == 0` or `> attestors.len()`, or
+    /// duplicate key in set).
+    InvalidAttestorConfig = 49,
+    /// Fewer than `threshold` signatures were supplied for threshold attestation.
+    InsufficientAttestations = 50,
+    /// More than one signature from the same attestor key was supplied.
+    DuplicateAttestorSignature = 51,
+    /// A signature's signer public key is not in the service's attestor set.
+    UnknownAttestor = 52,
+    /// Signatures are not in strictly ascending lexicographical order by signer.
+    InvalidAttestorOrder = 53,
 }

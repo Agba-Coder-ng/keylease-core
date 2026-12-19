@@ -669,6 +669,66 @@ separately) so the script also runs `finalize_settlement` once
    (directly, after `--advance-ledger-cmd`, or via `--wait`), calls
    `finalize_settlement` to release escrow and then queries `stellar events`.
 
+### Build, sign and submit an attested settlement
+
+The configured service attestor signs the exact domain-separated bytes described
+in the [contract reference](contract-reference.md#signed-message-format). This
+example uses Python's `cryptography` Ed25519 implementation. Run the signer in a
+trusted environment; never commit or print the attestor seed. Set `LEASE_ID`,
+`SERVICE_ID`, `VERIFIED_CALLS` and `VALID_UNTIL` from the lease and current ledger
+state, and enter the 32-byte seed at the hidden prompt:
+
+```bash
+read -rsp 'Attestor seed (hex): ' ATTESTOR_SEED_HEX; echo
+export ATTESTOR_SEED_HEX
+export LEASE_ID SERVICE_ID VERIFIED_CALLS VALID_UNTIL
+ATTESTATION_JSON=$(python3 - <<'PY'
+import json
+import os
+import struct
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+lease_id = int(os.environ['LEASE_ID'])
+service_id = int(os.environ['SERVICE_ID'])
+verified_calls = int(os.environ['VERIFIED_CALLS'])
+valid_until = int(os.environ['VALID_UNTIL'])
+message = (
+    b'keylease/usage-attestation/v1'
+    + struct.pack('>Q', lease_id)
+    + struct.pack('>Q', service_id)
+    + struct.pack('>I', verified_calls)
+    + struct.pack('>Q', valid_until)
+)
+if len(message) != 57:
+    raise SystemExit(f'unexpected attestation message size: {len(message)}')
+seed = bytes.fromhex(os.environ['ATTESTOR_SEED_HEX'])
+if len(seed) != 32:
+    raise SystemExit('ATTESTOR_SEED_HEX must encode exactly 32 bytes')
+signature = Ed25519PrivateKey.from_private_bytes(seed).sign(message)
+print(json.dumps({
+    'lease_id': lease_id,
+    'service_id': service_id,
+    'verified_calls': verified_calls,
+    'valid_until': valid_until,
+    'signature': signature.hex(),
+}, separators=(',', ':')))
+PY
+)
+unset ATTESTOR_SEED_HEX
+
+stellar contract invoke --id "$REGISTRY" --source-account "$PROVIDER" \
+  --network "$NETWORK" --send=yes -- settle_lease_attested \
+  --provider "$PROVIDER" --lease_id "$LEASE_ID" \
+  --verified_calls "$VERIFIED_CALLS" --attestation "$ATTESTATION_JSON"
+unset ATTESTATION_JSON
+```
+
+`$PROVIDER` must be the provider identity configured in the Stellar CLI and must
+own the lease's service. The contract checks that the signed lease, service,
+call count and validity timestamp match the submitted arguments and current
+ledger time. Do not reuse signatures across leases or change a signed field.
+
 ### Expected events
 
 A completed local run emits four contract events in order (each with

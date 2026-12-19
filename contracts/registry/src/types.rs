@@ -234,6 +234,48 @@ pub struct UsageAttestation {
     pub signature: BytesN<64>,
 }
 
+/// M-of-N threshold attestor configuration for a service.
+///
+/// Configured via [`crate::KeyLeaseRegistry::set_service_attestors`]. When
+/// active, settling a lease of this service requires at least `threshold`
+/// distinct valid Ed25519 signatures from keys in `attestors`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AttestorSet {
+    /// Distinct Ed25519 public keys authorized to sign usage attestations.
+    pub attestors: Vec<BytesN<32>>,
+    /// Minimum number of distinct valid signatures required to settle.
+    pub threshold: u32,
+}
+
+/// A single attestor's Ed25519 signature for a threshold usage attestation.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AttestorSignature {
+    /// Ed25519 public key of the signing attestor (must be in `AttestorSet::attestors`).
+    pub signer: BytesN<32>,
+    /// Ed25519 signature over [`crate::usage_attestation_message`].
+    pub signature: BytesN<64>,
+}
+
+/// A threshold-signed statement from a service's attestor set that a lease
+/// consumed a given number of calls.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThresholdUsageAttestation {
+    /// The lease this attestation was issued for.
+    pub lease_id: u64,
+    /// The service that lease belongs to.
+    pub service_id: u64,
+    /// Calls the attestors observed (and signed) for that lease.
+    pub verified_calls: u32,
+    /// Last ledger timestamp at which this attestation is accepted, inclusive.
+    pub valid_until: u64,
+    /// Distinct attestor signatures over [`crate::usage_attestation_message`],
+    /// sorted in strictly ascending lexicographical order by `signer`.
+    pub signatures: Vec<AttestorSignature>,
+}
+
 /// Lifecycle of a settlement inside the consumer challenge window.
 #[contracttype]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

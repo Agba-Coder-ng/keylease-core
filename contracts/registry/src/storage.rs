@@ -19,7 +19,7 @@
 //! | `set_token` | extend, unless the token is unchanged | — | — |
 //! | `set_service_active`, `update_service` | — | extend (save) | — |
 //! | `set_service_attestor` | — | attestor entry extends when set, is removed when cleared | — |
-//! | `set_service_attestor` | — | attestor entry extends when set, is removed when cleared | — |
+//! | `set_service_attestors` | — | threshold attestor entry extends when set, is removed when cleared | — |
 //! | `create_lease` | extend | extend | extend (save) |
 //! | `settle_lease`, `revoke_expired_lease` | — | — | extend (save) |
 //! | [`crate::KeyLeaseRegistry::bump_service`] | — | extend | — |
@@ -61,7 +61,7 @@ use soroban_sdk::{contracttype, Address, BytesN, Env, Map, Symbol, TryFromVal, V
 /// | Version | Layout |
 /// | --- | --- |
 /// | `0` | v0.2.x and earlier: the v1 layout without a `SchemaVersion` entry |
-/// | `1` | `Admin`, `Token`, `ServiceCount`, `LeaseCount`, `Service(u64)`, `Lease(u64)`, `ServiceStats(u64)`, `LeaseRevoked(u64)`, `ServiceAttestor(u64)`, `PendingUpgrade`, `ProviderServices(Address)`, `CancelRequest(u64)`, `Settlement(u64)`, `SchemaVersion`, `PendingAdmin`, `Paused`, `ProtocolFeeBps`, `FeeRecipient`, `SettlementFee(u64)` |
+/// | `1` | `Admin`, `Token`, `ServiceCount`, `LeaseCount`, `Service(u64)`, `Lease(u64)`, `ServiceStats(u64)`, `LeaseRevoked(u64)`, `ServiceAttestor(u64)`, `PendingUpgrade`, `ProviderServices(Address)`, `CancelRequest(u64)`, `Settlement(u64)`, `SchemaVersion`, `PendingAdmin`, `Paused`, `ProtocolFeeBps`, `FeeRecipient`, `SettlementFee(u64)`, `ServiceAttestorSet(u64)` |
 ///
 /// Every key in `1` other than `SchemaVersion` that v0.2.x did not have reads
 /// as absent on legacy data and defaults safely, so `0 -> 1` rewrites nothing.
@@ -76,8 +76,8 @@ pub const LEGACY_SCHEMA_VERSION: u32 = 0;
 
 use crate::errors::Error;
 use crate::types::{
-    CancelRequest, Lease, LeasePage, PendingAdminTransfer, PendingUpgrade, ProviderServicePage,
-    Service, ServicePage, ServiceStats, Settlement, SettlementFee,
+    AttestorSet, CancelRequest, Lease, LeasePage, PendingAdminTransfer, PendingUpgrade,
+    ProviderServicePage, Service, ServicePage, ServiceStats, Settlement, SettlementFee,
 };
 use crate::SETTLE_GRACE_PERIOD_SECS;
 
@@ -189,6 +189,9 @@ pub enum DataKey {
     /// Protocol fee locked in for a proposed settlement (persistent storage).
     /// Appended; an absent key means the proposal carries no fee.
     SettlementFee(u64),
+    /// Optional M-of-N threshold attestor set for a service (persistent storage).
+    /// Appended; an absent key means no threshold set is configured.
+    ServiceAttestorSet(u64),
 }
 
 // ---------------------------------------------------------------------------
@@ -441,6 +444,13 @@ pub fn extend_service_ttl(env: &Env, service_id: u64) {
             .persistent()
             .extend_ttl(&attestor_key, LEDGER_BUMP_THRESHOLD, extend_to);
     }
+
+    let threshold_key = DataKey::ServiceAttestorSet(service_id);
+    if env.storage().persistent().has(&threshold_key) {
+        env.storage()
+            .persistent()
+            .extend_ttl(&threshold_key, LEDGER_BUMP_THRESHOLD, extend_to);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -449,11 +459,13 @@ pub fn extend_service_ttl(env: &Env, service_id: u64) {
 
 /// Register, replace or clear the ed25519 attestor key of a service.
 ///
-/// `None` removes the entry, which is also how a service opts back out: no
-/// attestor key means `settle_lease` needs no signature, exactly as before this
-/// feature existed.
+/// `None` removes both the single-attestor key and any threshold attestor set,
+/// restoring the no-attestor trust model. Setting `Some` replaces any existing
+/// threshold set so a service stays unambiguously in one attestation mode.
 pub fn set_service_attestor(env: &Env, service_id: u64, attestor: Option<&BytesN<32>>) {
     let key = DataKey::ServiceAttestor(service_id);
+    let threshold_key = DataKey::ServiceAttestorSet(service_id);
+    env.storage().persistent().remove(&threshold_key);
     match attestor {
         Some(attestor) => {
             env.storage().persistent().set(&key, attestor);
@@ -467,11 +479,39 @@ pub fn set_service_attestor(env: &Env, service_id: u64, attestor: Option<&BytesN
 }
 
 /// Pure lookup for a service's attestor key. An absent entry means the service
-/// has not opted in to attestation.
+/// has not opted in to single-key attestation.
 pub fn get_service_attestor(env: &Env, service_id: u64) -> Option<BytesN<32>> {
     env.storage()
         .persistent()
         .get(&DataKey::ServiceAttestor(service_id))
+}
+
+/// Register, replace or clear the M-of-N threshold attestor set of a service.
+///
+/// Setting `Some` removes any single-attestor entry so the service stays in
+/// threshold mode; `None` clears the threshold set.
+pub fn set_service_attestors(env: &Env, service_id: u64, config: Option<&AttestorSet>) {
+    let key = DataKey::ServiceAttestorSet(service_id);
+    match config {
+        Some(config) => {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::ServiceAttestor(service_id));
+            env.storage().persistent().set(&key, config);
+            let extend_to = LEDGER_BUMP_EXTEND.min(ttl_ceiling(env));
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, extend_to);
+        }
+        None => env.storage().persistent().remove(&key),
+    }
+}
+
+/// Pure lookup for a service's threshold attestor set.
+pub fn get_service_attestors(env: &Env, service_id: u64) -> Option<AttestorSet> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::ServiceAttestorSet(service_id))
 }
 
 /// Pure lookup: reads a service and touches no storage metadata.

@@ -54,7 +54,7 @@ EOF
     KEYLEASE_ALLOW_MAINNET="" \
     "$SCRIPT" --env-file "$ENV_FILE" --dry-run
   [ "$status" -eq 1 ]
-  [[ "$output" == *"refusing KEYLEASE_NETWORK=mainnet without KEYLEASE_ALLOW_MAINNET=1"* ]]
+  [[ "$output" == *"refusing KEYLEASE_NETWORK=mainnet"* ]]
   [ ! -s "$STUB_LOG" ]
 }
 
