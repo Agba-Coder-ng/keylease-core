@@ -90,6 +90,7 @@ nav:
           - Revenue splits (#133): design/133-revenue-splits.md
           - Transferable leases (#134): design/transferable-leases.md
           - Optional oracle attestation (#136): design/136-oracle-attestation.md
+          - Threshold attestation (#311): design/311-threshold-attestation.md
       - Release notes: releases/v0.2.1.md
       - v0.2.0: releases/v0.2.0.md
       - v0.1.0: releases/v0.1.0.md

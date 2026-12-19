@@ -406,6 +406,7 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `set_service_active` | `(provider: Address, service_id: u64, is_active: bool) -> Result<(), Error>` | Activate or deactivate a service. |
 | `update_service` | `(provider: Address, service_id: u64, rate_per_call: i128, endpoint_hash: BytesN<32>) -> Result<(), Error>` | Update the rate_per_call and/or endpoint_hash for a service. |
 | `set_service_attestor` | `(provider: Address, service_id: u64, attestor: Option<BytesN<32>>) -> Result<(), Error>` | Opt a service into, out of, or onto a different settlement attestor. |
+| `set_service_attestors` | `(provider: Address, service_id: u64, config: Option<AttestorSet>) -> Result<(), Error>` | Configure, rotate, or clear an M-of-N threshold attestor set for a service. |
 | `create_lease` | `(consumer: Address, service_id: u64, requested_calls: u32, duration_secs: u64) -> Result<u64, Error>` | Lock a deposit and mint a time-bound lease. |
 | `create_lease_for` | `(delegate: Address, consumer: Address, service_id: u64, requested_calls: u32, duration_secs: u64) -> Result<u64, Error>` | Mint a lease for `consumer`, submitted and co-signed by `delegate`. |
 | `request_early_cancel` | `(consumer: Address, lease_id: u64) -> Result<(), Error>` | Request an early cancellation of an active lease. |
@@ -415,6 +416,7 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `transfer_lease` | `(consumer: Address, lease_id: u64, new_consumer: Address) -> Result<(), Error>` | Transfer a lease to a new consumer, moving the access right and the refund path together. |
 | `settle_lease` | `(provider: Address, lease_id: u64, verified_calls: u32) -> Result<(), Error>` | Propose a settlement and open the consumer challenge window. |
 | `settle_lease_attested` | `(provider: Address, lease_id: u64, verified_calls: u32, attestation: UsageAttestation) -> Result<(), Error>` | Settle a lease using a signed usage attestation. |
+| `settle_lease_threshold_attested` | `(provider: Address, lease_id: u64, verified_calls: u32, attestation: ThresholdUsageAttestation) -> Result<(), Error>` | Settle a lease using an M-of-N threshold usage attestation. |
 | `finalize_settlement` | `(lease_id: u64) -> Result<(), Error>` | Release a proposed settlement after its challenge window has closed. |
 | `challenge_settlement` | `(consumer: Address, lease_id: u64, evidence_hash: BytesN<32>) -> Result<(), Error>` | Dispute a proposed settlement with an evidence hash. |
 | `cancel_challenge` | `(consumer: Address, lease_id: u64) -> Result<(), Error>` | Withdraw an active challenge, returning the settlement to `Pending`. |
@@ -433,6 +435,8 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `service_count` | `() -> u64` | Total number of services registered. |
 | `lease_count` | `() -> u64` | Total number of leases ever created. |
 | `get_service` | `(service_id: u64) -> Result<Service, Error>` | Fetch a registered service. |
+| `get_service_attestor` | `(service_id: u64) -> Option<BytesN<32>>` | Fetch the single-key settlement attestor configured for `service_id`, if any. |
+| `get_service_attestors` | `(service_id: u64) -> Option<AttestorSet>` | Fetch the M-of-N threshold attestor configuration for `service_id`, if any. |
 | `services_for_provider` | `(provider: Address, after: u32, limit: u32) -> Result<ProviderServicePage, Error>` | List the services `provider` owns, oldest first, one bounded page at a time. |
 | `get_lease` | `(lease_id: u64) -> Result<Lease, Error>` | Fetch a lease. |
 | `quote_lease` | `(service_id: u64, requested_calls: u32, duration_secs: u64) -> Result<LeaseQuote, Error>` | Predict what `KeyLeaseRegistry::create_lease` would lock, without auth or a transfer. |
@@ -601,10 +605,10 @@ return the version now in force.
 Every state-changing entry point other than the ones listed below — `set_token`,
 `propose_admin`, `cancel_admin_transfer`, `accept_admin`,
 `register_service`, `set_service_active`, `update_service`,
-`set_service_attestor`, `create_lease`, `create_lease_for`,
+`set_service_attestor`, `set_service_attestors`, `create_lease`, `create_lease_for`,
 `request_early_cancel`, `withdraw_early_cancel`, `reject_early_cancel`,
-`approve_early_cancel`, `settle_lease`, `settle_lease_attested` and
-`revoke_expired_lease` — first checks that the stored schema equals
+`approve_early_cancel`, `settle_lease`, `settle_lease_attested`,
+`settle_lease_threshold_attested` and `revoke_expired_lease` — first checks that the stored schema equals
 `SCHEMA_VERSION`. Otherwise it returns `SchemaMigrationRequired` (data older than
 the code) or `SchemaVersionUnsupported` (data newer than the code). `init`,
 `propose_upgrade`, `cancel_upgrade`, `execute_upgrade`, `migrate`,
@@ -805,6 +809,50 @@ service's leases.
 - **Notes:** when `Some(key)` is set, `settle_lease` returns
   `AttestationRequired` and settlements must use `settle_lease_attested`. Passing
   `None` disables the requirement for every unsettled lease on the service.
+
+### `set_service_attestors`
+
+```rust
+pub fn set_service_attestors(
+    env: Env,
+    provider: Address,
+    service_id: u64,
+    config: Option<AttestorSet>,
+) -> Result<(), Error>
+```
+
+Configure, rotate, or clear an M-of-N threshold Ed25519 attestor set for a
+service.
+
+- **Caller / auth:** `provider`, and it must own the service.
+- **Preconditions:** when `Some(config)`, `1 <= attestors.len() <=
+  MAX_ATTESTOR_SET_SIZE` (`16`), `1 <= threshold <= attestors.len()`, and all
+  keys in `attestors` must be distinct.
+- **State:** writes `ServiceAttestorSet(service_id)` and removes any
+  `ServiceAttestor(service_id)` when `Some`; removes `ServiceAttestorSet` when
+  `None`. Takes effect immediately for all unsettled leases of the service.
+- **Events:** `service_attestors_set { service_id, provider, config }`.
+- **Errors:** `ServiceNotFound`, `Unauthorized`, `InvalidAttestorConfig`,
+  `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
+- **Views:** `get_service_attestor(service_id)` and
+  `get_service_attestors(service_id)` return the active single or threshold
+  configuration without extending TTL.
+
+### `get_service_attestor`
+
+```rust
+pub fn get_service_attestor(env: Env, service_id: u64) -> Option<BytesN<32>>
+```
+
+Fetch the single-key settlement attestor configured for `service_id`, if any.
+
+### `get_service_attestors`
+
+```rust
+pub fn get_service_attestors(env: Env, service_id: u64) -> Option<AttestorSet>
+```
+
+Fetch the M-of-N threshold attestor configuration for `service_id`, if any.
 
 ---
 
@@ -1073,6 +1121,36 @@ configured attestor.
   `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
 - **Notes:** an invalid Ed25519 signature aborts inside the Soroban host crypto
   primitive before any state writes or token transfers.
+
+### `settle_lease_threshold_attested`
+
+```rust
+pub fn settle_lease_threshold_attested(
+    env: Env,
+    provider: Address,
+    lease_id: u64,
+    verified_calls: u32,
+    attestation: ThresholdUsageAttestation,
+) -> Result<(), Error>
+```
+
+Propose a settlement using at least `M` distinct valid Ed25519 signatures from
+the service's registered `AttestorSet`.
+
+- **Caller / auth:** `provider`, and it must own the lease's service.
+- **Preconditions:** `now <= attestation.valid_until`, `attestation` matches
+  `lease_id`, `service_id`, and `verified_calls`, the service has an
+  `AttestorSet`, at least `threshold` distinct signatures from `attestors` are
+  present in strictly ascending lexicographical order by `signer`, and every
+  Ed25519 signature verifies over `usage_attestation_message`.
+- **Effects:** same settlement proposal state transitions and challenge window
+  as `settle_lease`.
+- **Events:** `lease_settlement_proposed { lease_id, provider, verified_calls,
+  payout, refund, challengeable_until }`.
+- **Errors:** `AttestationStale`, `AttestationMismatch`,
+  `AttestorNotConfigured`, `InsufficientAttestations`,
+  `DuplicateAttestorSignature`, `UnknownAttestor`, `InvalidAttestorOrder`,
+  `InvalidAttestorConfig`, plus the `settle_lease` settlement errors.
 
 ### `finalize_settlement`
 
@@ -1418,6 +1496,7 @@ because topics are positional and indexers filter on them.
 | `service_status_changed` | `service_id` | `schema_version`, `provider`, `is_active` |
 | `service_rate_updated` | `service_id` | `schema_version`, `provider`, `rate_per_call`, `endpoint_hash` |
 | `service_attestor_set` | `service_id` | `schema_version`, `provider`, `attestor` |
+| `service_attestors_set` | `service_id` | `schema_version`, `provider`, `config` |
 | `lease_created` | `lease_id` | `schema_version`, `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit`, `rate_per_call` |
 | `lease_transferred` | `lease_id` | `schema_version`, `from`, `to` |
 | `lease_settlement_proposed` | `lease_id` | `schema_version`, `provider`, `verified_calls`, `payout`, `refund`, `challengeable_until` |
@@ -1546,6 +1625,23 @@ pub struct PendingAdminTransfer {
     pub proposed_at: u64,
     pub expires_at: u64,
 }
+
+pub struct AttestorSet {
+    pub attestors: Vec<BytesN<32>>,
+    pub threshold: u32,
+}
+
+pub struct AttestorSignature {
+    pub signer: BytesN<32>,
+    pub signature: BytesN<64>,
+}
+
+pub struct ThresholdUsageAttestation {
+    pub lease_id: u64,
+    pub service_id: u64,
+    pub verified_calls: u32,
+    pub valid_until: u64,
+    pub signatures: Vec<AttestorSignature>,
 }
 ```
 
@@ -1592,6 +1688,7 @@ pub enum DataKey {
     ProtocolFeeBps,            // instance: u32 fee in basis points
     FeeRecipient,              // instance: optional fee recipient
     SettlementFee(u64),        // persistent: fee locked into a proposal
+    ServiceAttestorSet(u64),   // persistent: optional M-of-N threshold attestor set
 }
 ```
 
@@ -1788,6 +1885,11 @@ table together.
 | 46 | `FeeTooHigh` | The configured protocol fee exceeds `MAX_PROTOCOL_FEE_BPS`. |
 | 47 | `FeeRecipientNotSet` | A non-zero protocol fee requires a configured recipient. |
 | 48 | `InvalidFeeRecipient` | The registry itself cannot receive protocol fees. |
+| 49 | `InvalidAttestorConfig` | Invalid threshold attestor configuration (empty set, exceeds `MAX_ATTESTOR_SET_SIZE`, `threshold == 0` or `> attestors.len()`, or duplicate key in set). |
+| 50 | `InsufficientAttestations` | Fewer than `threshold` signatures were supplied for threshold attestation. |
+| 51 | `DuplicateAttestorSignature` | More than one signature from the same attestor key was supplied. |
+| 52 | `UnknownAttestor` | A signature's signer public key is not in the service's attestor set. |
+| 53 | `InvalidAttestorOrder` | Signatures are not in strictly ascending lexicographical order by signer. |
 <!-- END ABI_ERRORS -->
 
 ## Invoking with the Stellar CLI
