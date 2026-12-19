@@ -74,6 +74,7 @@ nav:
       - Developer guide: developer-guide.md
       - Deployment: deployment.md
       - Mainnet runbook: mainnet-runbook.md
+      - Emergency pause runbook: incident-response.md
       - Troubleshooting: troubleshooting.md
       - FAQ: faq.md
   - Project:

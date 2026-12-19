@@ -6,7 +6,8 @@ use soroban_sdk::{
         storage::{Instance as _, Persistent as _},
         Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke,
     },
-    token, xdr, Address, BytesN, Env, Event, IntoVal, Map, String, Symbol, TryFromVal, Val, Vec,
+    token, xdr, Address, Bytes, BytesN, Env, Event, IntoVal, Map, String, Symbol, TryFromVal, Val,
+    Vec,
 };
 
 use keylease_mock_token::{MockToken, MockTokenClient};
@@ -47,6 +48,25 @@ const GRACE: u64 = 24 * 60 * 60;
 /// Ledgers to jump so an entry extended to the bump target falls below the bump
 /// threshold while keeping enough life left to stay readable.
 const LEDGERS_PAST_BUMP_THRESHOLD: u32 = LEDGER_BUMP_EXTEND - 5_000;
+
+#[test]
+fn test_usage_attestation_message_matches_documented_canonical_vector() {
+    let env = Env::default();
+    let lease_id = 1u64;
+    let service_id = 0x0102_0304_0506_0708u64;
+    let verified_calls = 0x0a0b_0c0du32;
+    let valid_until = 0x1112_1314_1516_1718u64;
+
+    let message =
+        crate::usage_attestation_message(&env, lease_id, service_id, verified_calls, valid_until);
+    let mut expected = std::vec::Vec::from(&b"keylease/usage-attestation/v1"[..]);
+    expected.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+    expected.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    expected.extend_from_slice(&[10, 11, 12, 13]);
+    expected.extend_from_slice(&[17, 18, 19, 20, 21, 22, 23, 24]);
+    assert_eq!(message, Bytes::from_slice(&env, &expected));
+    assert_eq!(message.len(), 57);
+}
 
 // ---------------------------------------------------------------------------
 // Shared hostile SEP-41 test token helper (test-only; excluded from release Wasm)
@@ -3253,6 +3273,79 @@ fn test_settle_after_revoke_is_rejected() {
 }
 
 #[test]
+fn test_revoked_lease_rejects_every_later_state_change() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+
+    env.ledger().set_timestamp(1_100 + GRACE);
+    ctx.registry.revoke_expired_lease(&ctx.consumer, &lease_id);
+    assert_eq!(ctx.registry.lease_status(&lease_id), LeaseStatus::Revoked);
+    assert_eq!(ctx.registry.remaining_calls(&lease_id), 0);
+    assert_eq!(ctx.registry.locked_balance(&lease_id), 0);
+
+    let attestation = UsageAttestation {
+        lease_id,
+        service_id,
+        verified_calls: 10,
+        valid_until: env.ledger().timestamp(),
+        signature: BytesN::from_array(&env, &[0; 64]),
+    };
+    macro_rules! assert_rejected_without_event {
+        ($attempt:expr, $error:expr, $name:literal) => {{
+            assert_eq!($attempt, Err(Ok($error)), $name);
+            assert!(
+                env.events()
+                    .all()
+                    .filter_by_contract(&ctx.registry_id())
+                    .events()
+                    .is_empty(),
+                "{} emitted an event for a rejected revoked-lease operation",
+                $name
+            );
+        }};
+    }
+
+    assert_rejected_without_event!(
+        ctx.registry.try_settle_lease(&ctx.provider, &lease_id, &10),
+        Error::LeaseAlreadySettled,
+        "settle_lease"
+    );
+    assert_rejected_without_event!(
+        ctx.registry
+            .try_settle_lease_attested(&ctx.provider, &lease_id, &10, &attestation,),
+        Error::AttestorNotConfigured,
+        "settle_lease_attested"
+    );
+    assert_rejected_without_event!(
+        ctx.registry
+            .try_transfer_lease(&ctx.consumer, &lease_id, &Address::generate(&env),),
+        Error::LeaseNotTransferable,
+        "transfer_lease"
+    );
+    assert_rejected_without_event!(
+        ctx.registry
+            .try_request_early_cancel(&ctx.consumer, &lease_id),
+        Error::LeaseAlreadySettled,
+        "request_early_cancel"
+    );
+    assert_rejected_without_event!(
+        ctx.registry
+            .try_challenge_settlement(&ctx.consumer, &lease_id, &evidence_hash(&env)),
+        Error::SettlementNotFound,
+        "challenge_settlement"
+    );
+
+    assert_eq!(ctx.registry.lease_status(&lease_id), LeaseStatus::Revoked);
+    assert_eq!(ctx.registry.remaining_calls(&lease_id), 0);
+    assert_eq!(ctx.registry.locked_balance(&lease_id), 0);
+}
+
+#[test]
 fn test_revoke_after_settle_is_rejected() {
     let env = Env::default();
     env.ledger().set_timestamp(1_000);
@@ -6454,6 +6547,176 @@ fn test_paged_views_extend_no_ttl() {
         );
     }
     assert_eq!(instance_ttl(&env, &registry_id), instance_before);
+}
+
+#[test]
+fn test_every_read_only_view_preserves_all_storage_ttls() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let pending_admin = Address::generate(&env);
+    ctx.registry.propose_admin(&ctx.admin, &pending_admin);
+    ctx.registry
+        .propose_upgrade(&ctx.admin, &BytesN::from_array(&env, &[7; 32]));
+
+    let pending_lease = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    ctx.registry
+        .settle_lease(&ctx.provider, &pending_lease, &10);
+
+    let revoked_lease = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+    let settled_lease = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    ctx.registry
+        .settle_lease(&ctx.provider, &settled_lease, &10);
+
+    let cancel_lease = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100_000);
+    ctx.registry
+        .request_early_cancel(&ctx.consumer, &cancel_lease);
+
+    env.ledger().set_timestamp(1_000 + CHALLENGE_WINDOW_SECS);
+    ctx.registry.finalize_settlement(&settled_lease);
+    env.ledger().set_timestamp(1_100 + GRACE);
+    ctx.registry
+        .revoke_expired_lease(&ctx.consumer, &revoked_lease);
+    ctx.registry.pause(&ctx.admin);
+
+    let registry_id = ctx.registry_id();
+    let persistent_keys = std::vec![
+        DataKey::Service(service_id),
+        DataKey::ServiceStats(service_id),
+        DataKey::ProviderServices(ctx.provider.clone()),
+        DataKey::Lease(pending_lease),
+        DataKey::Lease(revoked_lease),
+        DataKey::Lease(settled_lease),
+        DataKey::Lease(cancel_lease),
+        DataKey::LeaseRevoked(revoked_lease),
+        DataKey::CancelRequest(cancel_lease),
+        DataKey::Settlement(pending_lease),
+        DataKey::Settlement(settled_lease),
+    ];
+    let views = [
+        "get_admin",
+        "get_pending_admin",
+        "get_token",
+        "get_protocol_fee",
+        "get_pending_upgrade",
+        "version",
+        "service_count",
+        "lease_count",
+        "get_service",
+        "services_for_provider",
+        "get_lease",
+        "quote_lease",
+        "lease_status",
+        "service_stats",
+        "schema_version",
+        "code_schema_version",
+        "remaining_calls",
+        "get_settlement",
+        "is_paused",
+        "locked_balance",
+        "get_services",
+        "get_leases",
+    ];
+
+    for view in views {
+        let instance_before = instance_ttl(&env, &registry_id);
+        let persistent_before: std::vec::Vec<u32> = persistent_keys
+            .iter()
+            .map(|key| persistent_ttl(&env, &registry_id, key))
+            .collect();
+
+        match view {
+            "get_admin" => {
+                ctx.registry.get_admin();
+            }
+            "get_pending_admin" => {
+                ctx.registry.get_pending_admin();
+            }
+            "get_token" => {
+                ctx.registry.get_token();
+            }
+            "get_protocol_fee" => {
+                ctx.registry.get_protocol_fee();
+            }
+            "get_pending_upgrade" => {
+                ctx.registry.get_pending_upgrade();
+            }
+            "version" => {
+                ctx.registry.version();
+            }
+            "service_count" => {
+                ctx.registry.service_count();
+            }
+            "lease_count" => {
+                ctx.registry.lease_count();
+            }
+            "get_service" => {
+                ctx.registry.get_service(&service_id);
+            }
+            "services_for_provider" => {
+                ctx.registry.services_for_provider(&ctx.provider, &0, &10);
+            }
+            "get_lease" => {
+                ctx.registry.get_lease(&pending_lease);
+            }
+            "quote_lease" => {
+                ctx.registry.quote_lease(&service_id, &1, &60);
+            }
+            "lease_status" => {
+                ctx.registry.lease_status(&revoked_lease);
+            }
+            "service_stats" => {
+                ctx.registry.service_stats(&service_id);
+            }
+            "schema_version" => {
+                ctx.registry.schema_version();
+            }
+            "code_schema_version" => {
+                ctx.registry.code_schema_version();
+            }
+            "remaining_calls" => {
+                ctx.registry.remaining_calls(&pending_lease);
+            }
+            "get_settlement" => {
+                ctx.registry.get_settlement(&pending_lease);
+            }
+            "is_paused" => {
+                ctx.registry.is_paused();
+            }
+            "locked_balance" => {
+                ctx.registry.locked_balance(&pending_lease);
+            }
+            "get_services" => {
+                ctx.registry.get_services(&1, &MAX_PAGE_SIZE);
+            }
+            "get_leases" => {
+                ctx.registry.get_leases(&1, &MAX_PAGE_SIZE);
+            }
+            _ => panic!("unhandled read-only view: {view}"),
+        }
+
+        assert_eq!(
+            instance_ttl(&env, &registry_id),
+            instance_before,
+            "{view} changed the instance TTL"
+        );
+        for (key, before) in persistent_keys.iter().zip(persistent_before) {
+            assert_eq!(
+                persistent_ttl(&env, &registry_id, key),
+                before,
+                "{view} changed TTL for {key:?}"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
