@@ -21,6 +21,15 @@ case "${1:-} ${2:-}" in
   'contract upload')
     printf '%064d\n' 0
     ;;
+  'contract info')
+    if [ "${3:-}" = 'hash' ]; then
+      if [ "${STUB_FAIL_INFO_HASH:-0}" = '1' ]; then
+        printf '%s\n' 'error: failed to fetch contract Wasm hash' >&2
+        exit 1
+      fi
+      printf '%s\n' "${STUB_WASM_HASH:-$(printf '%064d' 0)}"
+    fi
+    ;;
   'contract invoke')
     if [ -n "${STUB_STELLAR_EXIT:-}" ] && [ "${STUB_STELLAR_EXIT}" -ne 0 ]; then
       exit "${STUB_STELLAR_EXIT}"

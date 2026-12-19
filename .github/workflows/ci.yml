@@ -357,6 +357,17 @@ jobs:
       - name: Check contract reference covers exported ABI
         run: ./scripts/check-contract-reference.sh
 
+  links:
+    name: Link Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Checks relative links and heading anchors across every tracked Markdown
+      # file (including README, CONTRIBUTING and release notes that MkDocs does
+      # not build). External URLs are skipped so PR checks stay deterministic.
+      - name: Check Markdown links and anchors
+        run: ./scripts/check-links.sh --skip-external
+
   actionlint:
     name: Action Lint
     runs-on: ubuntu-latest

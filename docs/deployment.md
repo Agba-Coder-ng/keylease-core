@@ -240,14 +240,27 @@ stellar contract invoke --id $REGISTRY --source-account keylease-admin --network
 
 For a repeatable, pass/fail check, use the verification script. It reads the
 contract id from `.env` (or the environment), checks `version`, `get_admin`,
-`get_token` and a demo service, prints PASS/FAIL per check, and exits non-zero
-on mismatch:
+`get_token` and a demo service, optionally verifies the live Wasm hash when
+`KEYLEASE_EXPECTED_WASM_HASH` is set, prints PASS/FAIL per check (or `SKIP`
+for `wasm_hash` when unset), and exits non-zero on mismatch:
 
 ```bash
 ./scripts/verify-deployment.sh --env-file .env
+# Verify the live Wasm hash against an expected 64-hex-char SHA-256 digest:
+KEYLEASE_EXPECTED_WASM_HASH=$(sha256sum target/wasm32v1-none/release/keylease_registry.wasm | awk '{print $1}') \
+  ./scripts/verify-deployment.sh --env-file .env
 # Preview without network calls:
 ./scripts/verify-deployment.sh --env-file .env --dry-run
 ```
+
+Obtain the expected hash from the `Wasm hash` row in
+[Deployments](deployments.md), from the release `wasm-sha256.txt` (or CI
+`SHA256SUMS`) checksum artifact, or by running `sha256sum` or
+`stellar contract info hash --wasm` on a reproducible local build. This on-chain
+Wasm hash check **complements, rather than replaces**, the release checksum: the
+release checksum verifies the `.wasm` file itself, while
+`KEYLEASE_EXPECTED_WASM_HASH` proves the deployed contract instance on-chain is
+running that exact bytecode.
 
 `version` is embedded by `contractmeta!`, so it proves which release is live.
 The contract id itself is in the registry: see

@@ -25,6 +25,7 @@
 #   KEYLEASE_EXPECTED_VERSION       Expected version() output (optional).
 #   KEYLEASE_EXPECTED_FEE_BPS       Expected protocol fee in bps (optional).
 #   KEYLEASE_EXPECTED_FEE_RECIPIENT Expected fee recipient address or "none" (optional).
+#   KEYLEASE_EXPECTED_WASM_HASH     Expected 64-hex-char on-chain Wasm SHA-256 hash (optional).
 
 set -euo pipefail
 
@@ -38,9 +39,10 @@ cd "$REPO_ROOT"
 ENV_FILE=".env"
 DRY_RUN=0
 
-usage() { sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 die() { kl_die "$@"; }
 info() { kl_info "$@"; }
+need_value() { kl_need_value "$@"; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -64,6 +66,7 @@ KEYLEASE_TOKEN_ADDRESS="${KEYLEASE_TOKEN_ADDRESS:-}"
 KEYLEASE_EXPECTED_VERSION="${KEYLEASE_EXPECTED_VERSION:-}"
 KEYLEASE_EXPECTED_FEE_BPS="${KEYLEASE_EXPECTED_FEE_BPS:-${KEYLEASE_PROTOCOL_FEE_BPS:-}}"
 KEYLEASE_EXPECTED_FEE_RECIPIENT="${KEYLEASE_EXPECTED_FEE_RECIPIENT:-${KEYLEASE_FEE_RECIPIENT:-}}"
+KEYLEASE_EXPECTED_WASM_HASH="${KEYLEASE_EXPECTED_WASM_HASH:-}"
 
 [ -n "$KEYLEASE_CONTRACT_ID" ] || die "KEYLEASE_CONTRACT_ID is required (set it in $ENV_FILE or the environment)"
 printf '%s' "$KEYLEASE_CONTRACT_ID" | grep -Eq '^C[A-Z0-9]{55}$' \
@@ -74,11 +77,20 @@ if [ -n "$KEYLEASE_EXPECTED_FEE_BPS" ]; then
   printf '%s' "$KEYLEASE_EXPECTED_FEE_BPS" | grep -Eq '^[0-9]+$' \
     || die "KEYLEASE_EXPECTED_FEE_BPS must be a whole number, got: $KEYLEASE_EXPECTED_FEE_BPS"
 fi
+if [ -n "$KEYLEASE_EXPECTED_WASM_HASH" ]; then
+  KEYLEASE_EXPECTED_WASM_HASH="$(printf '%s' "$KEYLEASE_EXPECTED_WASM_HASH" | tr 'A-F' 'a-f')"
+  printf '%s' "$KEYLEASE_EXPECTED_WASM_HASH" | grep -Eq '^[0-9a-f]{64}$' \
+    || die "KEYLEASE_EXPECTED_WASM_HASH must be 64 hex characters, got: $KEYLEASE_EXPECTED_WASM_HASH"
+fi
 
 if [ "$DRY_RUN" = "1" ]; then
   fee_expect=""
   if [ -n "$KEYLEASE_EXPECTED_FEE_BPS" ] || [ -n "$KEYLEASE_EXPECTED_FEE_RECIPIENT" ]; then
     fee_expect=" (expect bps=${KEYLEASE_EXPECTED_FEE_BPS:-any}, recipient=${KEYLEASE_EXPECTED_FEE_RECIPIENT:-any})"
+  fi
+  wasm_dry_note="skipped: KEYLEASE_EXPECTED_WASM_HASH unset"
+  if [ -n "$KEYLEASE_EXPECTED_WASM_HASH" ]; then
+    wasm_dry_note="expect $KEYLEASE_EXPECTED_WASM_HASH"
   fi
   cat <<EOF
 dry run: no network calls will be made
@@ -95,6 +107,7 @@ dry run: no network calls will be made
     - get_token${KEYLEASE_TOKEN_ADDRESS:+ (expect $KEYLEASE_TOKEN_ADDRESS)}
     - get_protocol_fee${fee_expect}
     - get_service --service_id $KEYLEASE_SERVICE_ID
+    - wasm_hash ($wasm_dry_note)
 EOF
   exit 0
 fi
@@ -295,6 +308,42 @@ check_protocol_fee() {
   PASSES=$((PASSES + 1))
 }
 
+check_wasm_hash() {
+  if [ -z "$KEYLEASE_EXPECTED_WASM_HASH" ]; then
+    printf 'SKIP wasm_hash (KEYLEASE_EXPECTED_WASM_HASH is unset)\n'
+    return 0
+  fi
+
+  local output
+  if ! output="$(stellar contract info hash --id "$KEYLEASE_CONTRACT_ID" --network "$KEYLEASE_NETWORK" 2>&1)"; then
+    printf 'FAIL wasm_hash\n'
+    printf '  expected: %s\n' "$KEYLEASE_EXPECTED_WASM_HASH"
+    printf '%s\n' "$output" | sed 's/^/  /'
+    FAILURES=$((FAILURES + 1))
+    return 1
+  fi
+
+  local observed
+  observed="$(printf '%s\n' "$output" | unquote | tr 'A-F' 'a-f')"
+  if ! printf '%s' "$observed" | grep -Eq '^[0-9a-f]{64}$'; then
+    printf 'FAIL wasm_hash (unexpected stellar contract info hash output)\n'
+    printf '  expected: %s\n  observed: %s\n' "$KEYLEASE_EXPECTED_WASM_HASH" "$observed"
+    FAILURES=$((FAILURES + 1))
+    return 1
+  fi
+
+  if [ "$observed" != "$KEYLEASE_EXPECTED_WASM_HASH" ]; then
+    printf 'FAIL wasm_hash\n'
+    printf '  expected: %s\n  observed: %s\n' "$KEYLEASE_EXPECTED_WASM_HASH" "$observed"
+    FAILURES=$((FAILURES + 1))
+    return 1
+  fi
+
+  printf 'PASS wasm_hash\n'
+  printf '  expected: %s\n  observed: %s\n' "$KEYLEASE_EXPECTED_WASM_HASH" "$observed"
+  PASSES=$((PASSES + 1))
+}
+
 printf 'Verifying KeyLease deployment\n'
 info "contract: $KEYLEASE_CONTRACT_ID"
 info "network:  $KEYLEASE_NETWORK"
@@ -307,6 +356,7 @@ check_eq "get_admin" "$KEYLEASE_ADMIN" invoke_read get_admin || true
 check_eq "get_token" "$KEYLEASE_TOKEN_ADDRESS" invoke_read get_token || true
 check_protocol_fee || true
 check "get_service(service_id=$KEYLEASE_SERVICE_ID)" invoke_read get_service --service_id "$KEYLEASE_SERVICE_ID" || true
+check_wasm_hash || true
 
 printf '\nSummary: %d passed, %d warned, %d failed\n' "$PASSES" "$WARNINGS" "$FAILURES"
 [ "$FAILURES" -eq 0 ]
