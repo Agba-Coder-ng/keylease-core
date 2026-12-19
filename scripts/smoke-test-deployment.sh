@@ -86,8 +86,26 @@ printf '%s' "$KEYLEASE_SMOKE_VERIFIED_CALLS" | grep -Eq '^[01]$' || die "KEYLEAS
 printf '%s' "$KEYLEASE_SMOKE_DURATION_SECS" | grep -Eq '^[0-9]+$' || die "KEYLEASE_SMOKE_DURATION_SECS must be numeric"
 
 kl_init_dry_run
-run_capture() { kl_run_capture "$@"; }
-run_send() { kl_run_send "$@"; }
+# Placeholders such as <consumer-address> are printed verbatim rather than
+# shell-quoted (kl_plan uses %q), so the dry-run plan reads as a copyable
+# command template.
+run_capture() {
+  local placeholder="$1"; shift
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '[dry-run] %s\n' "$*" >&2
+    printf '%s' "$placeholder"
+  else
+    "$@"
+  fi
+}
+
+run_send() {
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '[dry-run] %s\n' "$*"
+  else
+    "$@"
+  fi
+}
 
 if [ "$DRY_RUN" != "1" ]; then
   command -v stellar >/dev/null 2>&1 || die "stellar CLI not found"
